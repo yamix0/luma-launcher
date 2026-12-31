@@ -149,7 +149,8 @@ if ($CheckRestart) {
   if (!$app.MainWindowHandle -or !$app.CloseMainWindow() -or !$app.WaitForExit(20000)) {
     throw 'Native restart or close failed'
   }
-  Write-Output 'PASS automatic restart, cached setup cleanup and close'
+  if ($app.ExitCode -ne 0) { throw "Restarted app exited with code $($app.ExitCode)" }
+  Verify 'automatic restart, cached setup cleanup and clean exit'
 }
 ConfirmNative
 if ($Previous) { Verify "Rust $oldVersion to Rust $((Get-ItemProperty $key).DisplayVersion)" }

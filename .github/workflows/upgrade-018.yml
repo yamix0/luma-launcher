@@ -58,7 +58,7 @@ jobs:
           if ((Get-FileHash $binary).Hash -ne 'c51a1eda91b11e0239d9349b66c11dbafb2c48ed763d19d05a9281f95b4cdf01') {
             throw 'Unexpected candidate payload'
           }
-          $options = @{Native=$candidate; Binary=$binary; CheckLibrary=$true}
+          $options = @{Native=$candidate; Binary=$binary; CheckLibrary=$true; CheckRestart=$true}
           if ($env:FROM -eq '0.1.6') { $options.Electron = $files[$env:FROM] }
           else { $options.Previous = $files[$env:FROM] }
           ./native/tests/upgrade.ps1 @options
