@@ -1,0 +1,159 @@
+param(
+  [string]$Electron,
+  [Parameter(Mandatory)][string]$Native,
+  [Parameter(Mandatory)][string]$Binary,
+  [switch]$CheckRestart
+)
+
+$ErrorActionPreference = 'Stop'
+$profilePath = Join-Path $env:APPDATA 'Luma'
+$target = Join-Path $env:TEMP "Luma Test $([guid]::NewGuid())"
+$exe = Join-Path $target 'Luma.exe'
+$uninstall = Join-Path $target 'Uninstall Luma.exe'
+$asar = Join-Path $target 'resources\app.asar'
+$installKey = 'HKCU:\Software\ac17f462-0e10-5c7e-9f2b-558f1cc0aa62'
+$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ac17f462-0e10-5c7e-9f2b-558f1cc0aa62'
+if ((Test-Path $profilePath) -or (Test-Path $key) -or (Test-Path $installKey)) {
+  throw 'Run this test in a clean Windows account'
+}
+
+function Run-Installer([string]$file, [string]$flags) {
+  $p = Start-Process -FilePath $file -ArgumentList $flags -WindowStyle Hidden -PassThru
+  if (!$p.WaitForExit(90000) -or $p.ExitCode) { throw "Setup failed for $file ($($p.ExitCode))" }
+}
+
+function Snapshot {
+  $files = Get-ChildItem $profilePath -Recurse -File -Force | Sort-Object FullName | ForEach-Object {
+    $_.FullName.Substring($profilePath.Length) + ' ' + (Get-FileHash -LiteralPath $_.FullName).Hash
+  }
+  $files -join [Environment]::NewLine
+}
+
+function Verify([string]$stage) {
+  if ((Snapshot) -cne $baseline -or (Get-FileHash $gameFile).Hash -ne $gameHash) {
+    throw "Profile or external game changed during $stage"
+  }
+  if ((Get-Content $extra -Raw) -ne 'unrelated') { throw 'Unrelated file changed' }
+  Write-Output "PASS $stage - all profile hashes and external files match"
+}
+
+function ConfirmNative {
+  $entry = Get-ItemProperty $key
+  if ($entry.DisplayVersion -ne (Get-Item $Binary).VersionInfo.ProductVersion -or
+      (Get-ItemProperty $installKey).InstallLocation -ne $target -or
+      $entry.InstallLocation -ne $target -or $entry.UninstallString -ne ('"' + $uninstall + '"') -or
+      !(Test-Path $uninstall) -or (Test-Path $asar) -or
+      (Get-FileHash $exe).Hash -ne (Get-FileHash $Binary).Hash) {
+    throw 'Native installation or registration mismatch'
+  }
+  $entries = @(Get-ChildItem (Split-Path $key) | Where-Object { $_.GetValue('UninstallString') -like "*$uninstall*" })
+  if ($entries.Count -ne 1) { throw 'Duplicate registration' }
+  foreach ($file in $legacyFiles) {
+    if (Test-Path -LiteralPath $file) { throw "Legacy file remains $file" }
+  }
+}
+
+function Remove-Luma {
+  Run-Installer $uninstall '/S'
+  $deadline = (Get-Date).AddSeconds(20)
+  while ((Test-Path $exe) -or (Test-Path $uninstall) -or (Test-Path $key) -or (Test-Path $installKey)) {
+    if ((Get-Date) -gt $deadline) { throw 'Uninstall did not finish' }
+    Start-Sleep -Milliseconds 250
+  }
+}
+
+$legacyFiles = @(
+  $asar, "$target\uninstallerIcon.ico", "$target\resources\app-update.yml", "$target\resources\elevate.exe",
+  "$target\locales\en-US.pak", "$target\locales\vi.pak", "$target\ffmpeg.dll",
+  "$target\resources.pak", "$target\icudtl.dat", "$target\v8_context_snapshot.bin"
+)
+if ($Electron) {
+  Run-Installer $Electron "/S /D=$target"
+  if (!(Test-Path $asar) -or (Get-ItemProperty $key).DisplayVersion -ne '0.1.6') {
+    throw 'Expected an Electron 0.1.6 installation'
+  }
+  $legacyFiles = @(Get-ChildItem -LiteralPath $target -Recurse -File |
+    Where-Object { $_.FullName -notin @($exe, $uninstall) } | ForEach-Object FullName)
+  Write-Output 'Installed Electron 0.1.6'
+} else {
+  # Reproduce the per-user registration and file layout without shipping the old runtime.
+  New-Item -ItemType Directory -Path "$target\resources", "$target\locales" | Out-Null
+  foreach ($file in $legacyFiles + @($exe, $uninstall)) {
+    [IO.File]::WriteAllText($file, '0.1.6 fixture')
+  }
+  New-Item -Path $installKey -Force | Out-Null
+  New-Item -Path $key -Force | Out-Null
+  Set-ItemProperty $installKey InstallLocation $target
+  Set-ItemProperty $key DisplayVersion '0.1.6'
+  Set-ItemProperty $key UninstallString ('"' + $uninstall + '" /currentuser')
+  Write-Output 'Created 0.1.6 migration fixture'
+}
+$extra = Join-Path $target 'user.txt'
+[IO.File]::WriteAllText($extra, 'unrelated')
+$gameFile = "$target.game.exe"
+[IO.File]::WriteAllText($gameFile, 'External game fixture')
+$gameHash = (Get-FileHash $gameFile).Hash
+$art = Join-Path $profilePath 'art\custom'
+New-Item -ItemType Directory -Path $art -Force | Out-Null
+$cover = Join-Path $art 'cover.png'
+[IO.File]::WriteAllBytes($cover, [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='))
+Copy-Item $cover "$art\hero.png"
+Copy-Item $cover "$art\logo.png"
+$game = @{
+  id='game-1'; title='Demo'; file=$gameFile; favorite=$true; playMs=12345678; lastPlayed=1740000000000
+  cover=([uri]$cover).AbsoluteUri; hero=([uri]"$art\hero.png").AbsoluteUri; logo=([uri]"$art\logo.png").AbsoluteUri
+  extra=@{source='legacy'}
+}
+$hidden = @{id='game-2'; title='Hidden'; file=$gameFile; hidden=$true; playMs=987654}
+$settings = @{
+  language='vi'; auto=$false; liveDiscovery=$false; welcome=$false; sound=$true; motion=$false
+  closeMode='exit'; roots=@('D:\Games'); ignored=@('c:\games\old.exe')
+}
+$utf8 = New-Object Text.UTF8Encoding($false)
+[IO.File]::WriteAllText("$profilePath\games.json", (ConvertTo-Json -InputObject @($game, $hidden) -Depth 5), $utf8)
+[IO.File]::WriteAllText("$profilePath\settings.json", (ConvertTo-Json $settings -Depth 5), $utf8)
+$updates = Join-Path $profilePath 'updates'
+New-Item -ItemType Directory -Path $updates | Out-Null
+[IO.File]::WriteAllText("$updates\keep.txt", 'unrelated')
+$baseline = Snapshot
+$flags = '/S --updated'
+$setup = $Native
+if ($CheckRestart) {
+  $flags += ' --force-run'
+  $setup = Join-Path $updates 'Luma-Setup.exe'
+  Copy-Item $Native $setup
+}
+Run-Installer $setup $flags
+if ($CheckRestart) {
+  $deadline = (Get-Date).AddSeconds(20)
+  do {
+    Start-Sleep -Milliseconds 250
+    $app = Get-Process Luma -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
+  } until (($app.MainWindowHandle -and !(Test-Path $setup)) -or (Get-Date) -gt $deadline)
+  if (Test-Path $setup) { throw 'Cached installer remains after restart' }
+  if (!$app.MainWindowHandle -or !$app.CloseMainWindow() -or !$app.WaitForExit(20000)) {
+    throw 'Native restart or close failed'
+  }
+  Write-Output 'PASS automatic restart, cached setup cleanup and close'
+}
+ConfirmNative
+Verify 'Electron to Rust'
+$lock = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
+try {
+  $blocked = Start-Process $Native -ArgumentList '/S --updated' -PassThru -Wait -WindowStyle Hidden
+  if ($blocked.ExitCode -ne 2) { throw 'Setup should reject a locked executable' }
+} finally {
+  $lock.Dispose()
+}
+ConfirmNative
+Verify 'locked executable'
+Run-Installer $Native '/S --updated'
+ConfirmNative
+Verify 'Rust in-place update'
+Remove-Luma
+Verify 'Rust uninstall'
+Run-Installer $Native "/S /D=$target"
+ConfirmNative
+Verify 'Rust reinstall'
+Remove-Luma
+Verify 'final uninstall'

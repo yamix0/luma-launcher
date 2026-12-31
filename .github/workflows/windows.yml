@@ -19,56 +19,33 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - name: Check scripts and version
+      - name: Test Rust
+        shell: pwsh
+        working-directory: native
+        run: |
+          cargo fmt -p luma-native --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --release --locked -p luma-native
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Package and test Windows installer
         shell: pwsh
         run: |
-          foreach ($file in Get-ChildItem -Path src,tests,tools -Recurse -File -Include *.js,*.cjs) {
-            node --check $file.FullName
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          .\native\build.ps1 -MakeNsis $nsis
+          $binary = Get-Item native/target/x86_64-pc-windows-msvc/release/luma-native.exe
+          $version = $binary.VersionInfo.ProductVersion
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
             throw "Expected tag v$version"
           }
-      - run: npm test
-      - run: npm run build
-      - name: Verify packaged UI and assets
-        run: npm test -- dist/win-unpacked/resources/app.asar
-      - name: Verify installation and removal
-        shell: pwsh
-        run: |
-          $setup = Get-Item dist/Luma-Setup-*-x64.exe
-          $target = Join-Path $env:RUNNER_TEMP LumaTest
-          $process = Start-Process $setup.FullName -ArgumentList "/S /D=$target" -PassThru -Wait
-          if ($process.ExitCode -or !(Test-Path "$target\Luma.exe")) { throw "Installation failed: $($process.ExitCode), $target" }
-          $profileDir = Join-Path $env:APPDATA Luma
-          New-Item -ItemType Directory -Force $profileDir | Out-Null
-          $library = Join-Path $profileDir games.json
-          '[]' | Set-Content $library
-          $upgrade = Start-Process $setup.FullName -ArgumentList '/S','--updated' -PassThru -Wait
-          if ($upgrade.ExitCode -or !(Test-Path "$target\Luma.exe") -or (Get-Content $library) -ne '[]') {
-            throw "In-place update failed or changed the library: $($upgrade.ExitCode), $target"
-          }
-          $remove = Get-Item "$target\Uninstall Luma.exe"
-          $process = Start-Process $remove.FullName -ArgumentList '/S' -PassThru -Wait
-          # NSIS may hand removal off to a temporary copy of the uninstaller.
-          $deadline = (Get-Date).AddSeconds(15)
-          while ((Test-Path "$target\Luma.exe") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
-          if ($process.ExitCode -or (Test-Path "$target\Luma.exe")) { throw "Uninstall failed: $($process.ExitCode), $target" }
-          if (!(Test-Path $library) -or (Get-Content $library) -ne '[]') { throw 'Silent uninstall changed the library' }
-          $hash = (Get-FileHash -Algorithm SHA256 $setup).Hash.ToLower()
-          "$hash  $($setup.Name)" | Set-Content "$($setup.FullName).sha256" -Encoding ascii
+          $setup = Get-Item "dist/Luma-Setup-$version-x64.exe"
+          .\native\tests\upgrade.ps1 -Native $setup.FullName -Binary $binary.FullName
+          "LUMA_SETUP=$($setup.Name)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - uses: actions/upload-artifact@v4
         with:
           name: Luma-Windows-x64
           path: |
-            dist/Luma-Setup-*-x64.exe
-            dist/Luma-Setup-*-x64.exe.sha256
+            dist/${{ env.LUMA_SETUP }}
+            dist/${{ env.LUMA_SETUP }}.sha256
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

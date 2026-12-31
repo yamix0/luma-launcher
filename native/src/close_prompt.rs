@@ -1,0 +1,212 @@
+use crate::{
+    island::Island,
+    render::{rect, rgb, Canvas, Rect},
+};
+use std::time::Instant;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Choice {
+    Cancel,
+    Exit,
+    Tray,
+}
+const BUTTONS: [(Choice, &str); 3] = [
+    (Choice::Cancel, "Cancel"),
+    (Choice::Exit, "Exit Luma"),
+    (Choice::Tray, "Minimize to tray"),
+];
+
+struct Layout {
+    area: Rect,
+    buttons: [Rect; 3],
+}
+impl Layout {
+    fn new(w: f32, h: f32) -> Self {
+        let width = (w - 32.).min(480.);
+        let area = rect((w - width) / 2., (h - 192.) / 2., width, 192.);
+        let tray = rect(area.right() - 188., area.bottom() - 66., 162., 40.);
+        let exit = rect(tray.x - 121., tray.y, 111., 40.);
+        let cancel = rect(area.x + 23., tray.y, 86., 40.);
+        Self {
+            area,
+            buttons: [cancel, exit, tray],
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Prompt {
+    open: bool,
+    island: Island,
+    focus: usize,
+    pub hover: Option<usize>,
+}
+impl Prompt {
+    pub fn show(&mut self) {
+        if !self.open {
+            self.focus = 2;
+            self.hover = None;
+            self.open = true;
+        }
+    }
+    pub fn dismiss(&mut self) {
+        self.open = false;
+    }
+    pub fn blocks(&self) -> bool {
+        self.open || self.moving()
+    }
+    pub fn moving(&self) -> bool {
+        self.island.active()
+    }
+    pub fn tick(&mut self, motion: bool, now: Instant) {
+        self.island.sync(self.open, motion, now);
+        self.island.tick(now);
+    }
+    pub fn key(&mut self, key: VIRTUAL_KEY, shift: bool) -> Option<Choice> {
+        if !self.open {
+            return None;
+        }
+        self.hover = None;
+        match key {
+            VK_ESCAPE => return Some(Choice::Cancel),
+            VK_RETURN | VK_SPACE => return Some(BUTTONS[self.focus].0),
+            VK_LEFT | VK_RIGHT | VK_TAB => {
+                let backwards = key == VK_LEFT || key == VK_TAB && shift;
+                self.focus = (self.focus + if backwards { 2 } else { 1 }) % 3;
+            }
+            _ => (),
+        }
+        None
+    }
+    pub fn pointer(&mut self, w: f32, h: f32, x: f32, y: f32, click: bool) -> Option<Choice> {
+        if !self.open || self.moving() {
+            return None;
+        }
+        let l = Layout::new(w, h);
+        self.hover = l.buttons.iter().position(|b| b.contains(x, y));
+        if !click {
+            return None;
+        }
+        if !l.area.contains(x, y) {
+            return Some(Choice::Cancel);
+        }
+        self.hover.map(|i| BUTTONS[i].0)
+    }
+    pub fn paint(&self, p: &Canvas, w: f32, h: f32, saving: bool) {
+        let l = Layout::new(w, h);
+        let a = l.area;
+        let Some(panel) = self
+            .island
+            .morph(rect(a.cx() - 28., a.cy() - 24., 56., 48.), a)
+        else {
+            return;
+        };
+        let text = rgb(0xf8f6ff);
+        let accent = rgb(0xe8deff);
+        let dark = rgb(0x171822);
+        let r = panel.radius + 6.;
+        p.fill(p.area(), 0., rgb(0x050610).alpha(0.66 * panel.opacity));
+        p.fill(panel.bounds, r, dark);
+        p.stroke(panel.bounds, r, 1., text.alpha(0.16));
+        p.clip(panel.bounds);
+        p.layer(panel.rows, (1. - panel.rows) * 6., || {
+            p.brand(rect(a.x + 28., a.y + 29., 30., 23.), rgb(0xffd8d1));
+            p.text(
+                "Close Luma?",
+                rect(a.x + 72., a.y + 18., a.w - 96., 43.),
+                24.,
+                750,
+                text,
+                false,
+            );
+            p.text(
+                "Minimize to keep Luma running in the system tray.",
+                rect(a.x + 28., a.y + 66., a.w - 52., 30.),
+                15.,
+                450,
+                rgb(0xc1c1d3),
+                false,
+            );
+            for (i, (choice, label)) in BUTTONS.iter().enumerate() {
+                let b = l.buttons[i];
+                let over = self.hover == Some(i);
+                let primary = *choice == Choice::Tray;
+                let disabled = saving && *choice == Choice::Exit;
+                let bg = if primary {
+                    if over {
+                        text
+                    } else {
+                        accent
+                    }
+                } else if over && !disabled {
+                    text.alpha(0.15)
+                } else if *choice == Choice::Exit {
+                    text.alpha(0.07)
+                } else {
+                    text.alpha(0.)
+                };
+                p.fill(b, 20., bg);
+                if self.focus == i && self.hover.is_none() && !primary {
+                    p.stroke(b, 20., 1.5, accent);
+                }
+                p.text(
+                    if disabled { "Saving…" } else { label },
+                    b,
+                    14.,
+                    600,
+                    if primary {
+                        dark
+                    } else if disabled {
+                        text.alpha(0.45)
+                    } else {
+                        text
+                    },
+                    true,
+                );
+            }
+        });
+        p.unclip();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn default_tray_escape_and_keyboard_navigation() {
+        let mut prompt = Prompt::default();
+        prompt.show();
+        assert_eq!(prompt.key(VK_RETURN, false), Some(Choice::Tray));
+        prompt.key(VK_TAB, false);
+        assert_eq!(prompt.key(VK_SPACE, false), Some(Choice::Cancel));
+        prompt.key(VK_RIGHT, false);
+        assert_eq!(prompt.key(VK_RETURN, false), Some(Choice::Exit));
+        assert_eq!(prompt.key(VK_ESCAPE, false), Some(Choice::Cancel));
+        prompt.dismiss();
+        assert_eq!(prompt.key(VK_RETURN, false), None);
+    }
+    #[test]
+    fn actions_follow_resize_and_ignore_clicks_during_motion() {
+        let mut prompt = Prompt::default();
+        let now = Instant::now();
+        prompt.show();
+        prompt.tick(true, now);
+        assert_eq!(prompt.pointer(684., 420., 0., 0., true), None);
+        prompt.tick(true, now + std::time::Duration::from_millis(340));
+        for (w, h) in [(684., 420.), (1600., 900.)] {
+            let l = Layout::new(w, h);
+            for (i, b) in l.buttons.iter().enumerate() {
+                assert_eq!(
+                    prompt.pointer(w, h, b.cx(), b.cy(), true),
+                    Some(BUTTONS[i].0)
+                );
+            }
+            assert_eq!(prompt.pointer(w, h, 0., 0., true), Some(Choice::Cancel));
+            assert_eq!(prompt.pointer(w, h, w / 2., h / 2., true), None);
+        }
+        prompt.dismiss();
+        prompt.tick(false, now);
+        assert!(!prompt.blocks());
+    }
+}
