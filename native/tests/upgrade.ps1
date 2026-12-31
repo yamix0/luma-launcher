@@ -140,16 +140,38 @@ if ($CheckRestart) {
 }
 Run-Installer $setup $flags
 if ($CheckRestart) {
-  $deadline = (Get-Date).AddSeconds(20)
+  Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class RestartWindow {
+  [DllImport("user32.dll")] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, int msg, int wp, int lp);
+  public static IntPtr Find(int id) {
+    IntPtr hwnd = IntPtr.Zero;
+    while ((hwnd=FindWindowEx(IntPtr.Zero,hwnd,"LumaNativeLibrary",null))!=IntPtr.Zero) {
+      uint pid;
+      GetWindowThreadProcessId(hwnd,out pid);
+      if(pid==id && IsWindowVisible(hwnd)) return hwnd;
+    }
+    return IntPtr.Zero;
+  }
+}
+'@
+  $deadline = (Get-Date).AddSeconds(40)
   do {
     Start-Sleep -Milliseconds 250
     $app = Get-Process Luma -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
-  } until (($app.MainWindowHandle -and !(Test-Path $setup)) -or (Get-Date) -gt $deadline)
+    $hwnd = if (@($app).Count -eq 1) { [RestartWindow]::Find($app.Id) } else { [IntPtr]::Zero }
+  } until (($hwnd -ne [IntPtr]::Zero -and !(Test-Path $setup)) -or (Get-Date) -gt $deadline)
   if (Test-Path $setup) { throw 'Cached installer remains after restart' }
-  if (@($app).Count -ne 1 -or !$app.MainWindowHandle) { throw 'Expected one restarted Luma window' }
+  if ($hwnd -eq [IntPtr]::Zero) { throw 'Expected one restarted Luma library window' }
   # Get-Process attaches by PID. Retain the process handle before the window exits.
   $handle = $app.Handle
-  if (!$handle -or !$app.CloseMainWindow() -or !$app.WaitForExit(20000)) {
+  Start-Sleep -Seconds 2
+  if (!$handle -or [RestartWindow]::Find($app.Id) -ne $hwnd -or
+      ![RestartWindow]::PostMessage($hwnd,16,0,0) -or !$app.WaitForExit(20000)) {
     throw 'Native restart or close failed'
   }
   if ($app.ExitCode -ne 0) { throw "Restarted app exited with code $($app.ExitCode)" }
