@@ -146,7 +146,10 @@ if ($CheckRestart) {
     $app = Get-Process Luma -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
   } until (($app.MainWindowHandle -and !(Test-Path $setup)) -or (Get-Date) -gt $deadline)
   if (Test-Path $setup) { throw 'Cached installer remains after restart' }
-  if (!$app.MainWindowHandle -or !$app.CloseMainWindow() -or !$app.WaitForExit(20000)) {
+  if (@($app).Count -ne 1 -or !$app.MainWindowHandle) { throw 'Expected one restarted Luma window' }
+  # Get-Process attaches by PID. Retain the process handle before the window exits.
+  $handle = $app.Handle
+  if (!$handle -or !$app.CloseMainWindow() -or !$app.WaitForExit(20000)) {
     throw 'Native restart or close failed'
   }
   if ($app.ExitCode -ne 0) { throw "Restarted app exited with code $($app.ExitCode)" }
