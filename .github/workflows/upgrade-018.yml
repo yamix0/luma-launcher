@@ -1,0 +1,64 @@
+name: Verify original installers against Luma 0.1.8
+on:
+  push:
+    branches: ['ci/upgrade-018-*']
+
+permissions:
+  contents: read
+
+jobs:
+  migration:
+    name: ${{ matrix.from }} to 0.1.8
+    runs-on: windows-2022
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        from: ['0.1.6', '0.1.7']
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check original packages and install on a clean runner
+        shell: pwsh
+        env:
+          FROM: ${{ matrix.from }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          trap {
+            $message = "$($_.Exception.Message) $($_.ScriptStackTrace)" -replace '[\r\n]+',' '
+            Write-Host "::error::$message"
+            exit 1
+          }
+          $hashes = @{
+            '0.1.6' = '7c2c1b037527b58a066a86f05f917b2075a290bb3f16830cf46e8a1f554abd2f'
+            '0.1.7' = 'a8275f018321988b3e6a5f1a0901f4e4b5e2178f84b8d0899b7b3ed4c2a6175d'
+            '0.1.8' = '98352b524214479e4db0464b08dbcd653e744ef7ff0a43710f373231d741210c'
+          }
+          "### Luma $env:FROM to 0.1.8" | Add-Content $env:GITHUB_STEP_SUMMARY
+          $files = @{}
+          foreach ($v in $env:FROM,'0.1.8') {
+            $name = "Luma-Setup-$v-x64.exe"
+            $path = Join-Path $pwd "packages/$name"
+            if ($v -eq '0.1.6') {
+              $path = Join-Path $env:RUNNER_TEMP $name
+              Invoke-WebRequest "https://github.com/yamix0/luma-launcher/releases/download/v0.1.6/$name" -OutFile $path
+            }
+            $digest = (Get-FileHash $path).Hash
+            if ($digest -ne $hashes[$v] -or (Get-Item $path).VersionInfo.ProductVersion -ne $v) {
+              throw "Unexpected installer $name ($digest)"
+            }
+            $files[$v] = $path
+            "- $name SHA-256 $digest" | Add-Content $env:GITHUB_STEP_SUMMARY
+          }
+          $candidate = $files['0.1.8']
+          7z e $candidate "-o$env:RUNNER_TEMP" Luma.exe.new -y
+          if ($LASTEXITCODE) { throw 'Cannot inspect candidate' }
+          $binary = Join-Path $env:RUNNER_TEMP 'Luma.exe.new'
+          if ((Get-FileHash $binary).Hash -ne 'c51a1eda91b11e0239d9349b66c11dbafb2c48ed763d19d05a9281f95b4cdf01') {
+            throw 'Unexpected candidate payload'
+          }
+          $options = @{Native=$candidate; Binary=$binary; CheckLibrary=$true}
+          if ($env:FROM -eq '0.1.6') { $options.Electron = $files[$env:FROM] }
+          else { $options.Previous = $files[$env:FROM] }
+          ./native/tests/upgrade.ps1 @options
