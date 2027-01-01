@@ -1,5 +1,5 @@
 diff --git a/native/src/updater.rs b/native/src/updater.rs
-index 3751e16..4f27185 100644
+index 3751e16..855d35e 100644
 --- a/native/src/updater.rs
 +++ b/native/src/updater.rs
 @@ -19,7 +19,7 @@ use windows::{
@@ -7,7 +7,7 @@ index 3751e16..4f27185 100644
  };
 
 -const REPO: &str = "yamix0/luma-launcher";
-+const REPO: &str = "yamix0/luma-launcher/b0bb1769a273177ab9d4a6ff8e6befec1d1aa2fc/packages";
++const REPO: &str = "yamix0/luma-launcher/ac70b8d4d74934325dd113c773b350b7017005c2/packages";
  const MAX_SIZE: u64 = 512 * 1024 * 1024;
 
  #[derive(Clone)]

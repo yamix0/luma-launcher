@@ -98,6 +98,8 @@ function Initialize-RemovalFixture {
   Copy-Item "$profilePath/settings.json" "$profilePath/settings.json.before-s9.bak"
   $null = New-Item -ItemType Directory -Path "$profilePath/art/native","$profilePath/cache"
   Copy-Item $cover "$profilePath/art/native/cover.img"
+  'synthetic artwork cache' | Set-Content "$profilePath/art/native/steamgrid.db"
+  'synthetic journal' | Set-Content "$profilePath/art/native/steamgrid.db-wal"
   'fixture' | Set-Content "$profilePath/cache/discovery.db"
 }
 

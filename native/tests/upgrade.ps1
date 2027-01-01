@@ -41,6 +41,7 @@ function Snapshot {
 }
 
 function Verify([string]$stage) {
+  if ($CheckRemoval -and ![Removal]::HasKey()) { throw "Credential lost during $stage" }
   $current = Snapshot
   if ($current -cne $baseline -or (Get-FileHash $gameFile).Hash -ne $gameHash) {
     Compare-Object ($baseline -split "\r?\n") ($current -split "\r?\n") | Format-Table | Out-Host
