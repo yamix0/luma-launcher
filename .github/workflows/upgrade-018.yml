@@ -8,13 +8,17 @@ permissions:
 
 jobs:
   migration:
-    name: ${{ matrix.from }} to 0.1.8
+    name: ${{ matrix.from }} to 0.1.8 (${{ matrix.mode }})
     runs-on: windows-2022
     timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
         from: ['0.1.6', '0.1.7']
+        mode: [installer]
+        include:
+          - from: '0.1.7'
+            mode: in-app
     steps:
       - uses: actions/checkout@v5
         with:
@@ -23,6 +27,7 @@ jobs:
         shell: pwsh
         env:
           FROM: ${{ matrix.from }}
+          MODE: ${{ matrix.mode }}
         run: |
           $ErrorActionPreference = 'Stop'
           trap {
@@ -61,4 +66,12 @@ jobs:
           $options = @{Native=$candidate; Binary=$binary; CheckLibrary=$true; CheckRestart=$true}
           if ($env:FROM -eq '0.1.6') { $options.Electron = $files[$env:FROM] }
           else { $options.Previous = $files[$env:FROM] }
+          if ($env:MODE -eq 'in-app') {
+            $client = Join-Path $pwd 'packages/test-client-017.exe'
+            if ((Get-FileHash $client).Hash -ne '74f5c712b95e049a50fb25216c50097ca38e87be35870e3780ebe88bb9484543') {
+              throw 'Unexpected test-channel client'
+            }
+            $options.TestClient = $client
+            '- Installed original 0.1.7, then substituted the 0.1.7 test-feed client for the in-app check.' | Add-Content $env:GITHUB_STEP_SUMMARY
+          }
           ./native/tests/upgrade.ps1 @options

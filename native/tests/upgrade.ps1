@@ -4,11 +4,15 @@ param(
   [switch]$CheckLibrary,
   [Parameter(Mandatory)][string]$Native,
   [Parameter(Mandatory)][string]$Binary,
-  [switch]$CheckRestart
+  [switch]$CheckRestart,
+  [string]$TestClient
 )
 
 $ErrorActionPreference = 'Stop'
 if ($Previous -and $Electron) { throw 'Use one original installer per clean runner' }
+if ($TestClient -and (!$Previous -or !$CheckRestart -or !$CheckLibrary)) {
+  throw 'In-app testing requires the previous Rust installer, restart and library checks'
+}
 $profilePath = Join-Path $env:APPDATA 'Luma'
 $target = Join-Path (Get-Item -LiteralPath $env:TEMP).FullName "Luma Test $([guid]::NewGuid())"
 $exe = Join-Path $target 'Luma.exe'
@@ -136,9 +140,18 @@ $setup = $Native
 if ($CheckRestart) {
   $flags += ' --force-run'
   $setup = Join-Path $updates 'Luma-Setup.exe'
-  Copy-Item $Native $setup
+  if (!$TestClient) { Copy-Item $Native $setup }
 }
-Run-Installer $setup $flags
+if ($TestClient) {
+  if ($oldVersion -ne '0.1.7' -or (Get-Item $TestClient).VersionInfo.ProductVersion -ne $oldVersion) {
+    throw 'Expected a 0.1.7 test-channel client'
+  }
+  # The standard client only supports stable releases. Keep its NSIS registration.
+  Copy-Item -LiteralPath $TestClient -Destination $exe -Force
+  & "$PSScriptRoot/in-app-update.ps1" -Exe $exe -Setup $setup -ExpectedHash (Get-FileHash $Native).Hash
+} else {
+  Run-Installer $setup $flags
+}
 if ($CheckRestart) {
   Add-Type @'
 using System;
@@ -167,6 +180,11 @@ public static class RestartWindow {
   } until (($hwnd -ne [IntPtr]::Zero -and !(Test-Path $setup)) -or (Get-Date) -gt $deadline)
   if (Test-Path $setup) { throw 'Cached installer remains after restart' }
   if ($hwnd -eq [IntPtr]::Zero) { throw 'Expected one restarted Luma library window' }
+  if ($TestClient) {
+    $command = (Get-CimInstance Win32_Process -Filter "ProcessId=$($app.Id)").CommandLine
+    if ($command -notmatch '(?:^|\s)--updated(?:\s|$)') { throw 'Missing --updated on restarted process' }
+    Write-Output "PASS restarted PID $($app.Id) with --updated"
+  }
   # Get-Process attaches by PID. Retain the process handle before the window exits.
   $handle = $app.Handle
   Start-Sleep -Seconds 2
