@@ -69,7 +69,7 @@ impl Benchmark {
             4..=19 => app.scroll(132.)?,
             20..=23 => app.press(app.view.favorite)?,
             24..=31 => {
-                if self.step % 2 == 0 {
+                if self.step.is_multiple_of(2) {
                     let index = app.view.range().start + app.view.columns;
                     let id = *app
                         .view
@@ -105,7 +105,7 @@ impl Benchmark {
             0..=3 => self.search.push(elapsed(start)),
             4..=19 => self.scroll.push(elapsed(start)),
             20..=23 => self.press.push(elapsed(start)),
-            24..=31 if self.step % 2 == 0 => self.detail.push(elapsed(start)),
+            24..=31 if self.step.is_multiple_of(2) => self.detail.push(elapsed(start)),
             _ => {}
         }
         fs::write(
