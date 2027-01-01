@@ -27,6 +27,15 @@ fn temp_path() -> PathBuf {
 }
 
 #[test]
+fn stable_build_replaces_same_version_candidate_only() {
+    assert!(newer_stable([1, 0, 0], "1.0.0-rc.1"));
+    assert!(!newer_stable([1, 0, 0], "1.0.0"));
+    assert!(!newer_stable([0, 1, 8], "1.0.0-rc.1"));
+    assert!(newer_stable([1, 0, 1], "1.0.0-rc.1"));
+    assert!(version("1.0.0-rc.1").is_none());
+}
+
+#[test]
 fn accepts_only_new_stable_releases() {
     let mut json = fixture();
     assert_eq!(latest(&json).unwrap().unwrap().version, "1.2.3");

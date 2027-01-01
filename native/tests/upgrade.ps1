@@ -80,7 +80,10 @@ $legacyFiles = @(
 if ($Previous) {
   Run-Installer $Previous "/S /D=$target"
   $oldVersion = (Get-ItemProperty $key).DisplayVersion
-  if (!(Test-Path $exe) -or [version]$oldVersion -ge [version](Get-Item $Binary).VersionInfo.ProductVersion) {
+  $nextVersion = (Get-Item $Binary).VersionInfo.ProductVersion
+  if (!(Test-Path $exe) -or [semver]$oldVersion -ge [semver]$nextVersion -or
+      $oldVersion -ne (Get-Item $Previous).VersionInfo.ProductVersion -or
+      (Get-Item $exe).VersionInfo.ProductVersion -ne $oldVersion) {
     throw 'Expected a clean install of an earlier Rust release'
   }
   Write-Output "PASS clean Rust install $oldVersion"

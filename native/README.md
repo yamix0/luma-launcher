@@ -107,12 +107,14 @@ The installed app checks GitHub Releases at startup and every six hours. F6 and 
 
 Run `./native/build.ps1` from the repository root with NSIS 3 on PATH, or pass `-MakeNsis` with the full path to `makensis.exe`. The script builds the x64 MSVC binary and writes the versioned installer and SHA-256 file to `dist/`. Use the version in `native/Cargo.toml` for release tags.
 
+Numbered candidates use a Cargo version such as `1.0.0-rc.1`. About, Windows product strings, installer filenames and the uninstall entry retain the suffix. The fixed Windows version uses the numeric components. A matching stable release supersedes the candidate. The Windows workflow skips publishing candidates and tests upgrades from 0.1.6, 0.1.7 and 0.1.8 on the `release-1.0.0-rc` branch.
+
 Setup uses the Electron per-user registration and existing install directory. Close Luma before running Setup manually. The updater passes `/S --updated --force-run` to replace the installed app and restart it. Uninstall leaves the entire profile in `%APPDATA%\Luma`.
 
 Run the migration test in a clean Windows account. The default fixture recreates the 0.1.6 registry entries and file layout. Pass `-Electron` with an external 0.1.6 installer to test the original release. Use `-Previous` with an older Rust installer for a cross-version upgrade. All paths compare every profile file by hash, check a locked executable and test removal and reinstallation. Add `-CheckRestart` on an interactive desktop to test automatic restart and cached installer cleanup.
 
 ```powershell
-.\native\tests\upgrade.ps1 -Native .\dist\Luma-Setup-0.1.8-x64.exe `
+.\native\tests\upgrade.ps1 -Native .\dist\Luma-Setup-1.0.0-rc.1-x64.exe `
   -Binary .\native\target\x86_64-pc-windows-msvc\release\luma-native.exe
 cargo test --release --locked --manifest-path native/Cargo.toml -p luma-native github_release_lookup -- --ignored
 ```

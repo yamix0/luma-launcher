@@ -1291,7 +1291,9 @@ impl View {
                 (Home, 5) => "F5",
                 _ => "",
             };
-            let limit = if toggle.is_some() || !value.is_empty() {
+            let limit = if page == About && i == 1 {
+                96.
+            } else if toggle.is_some() || !value.is_empty() {
                 46.
             } else {
                 17.
@@ -1344,7 +1346,7 @@ impl View {
                 center(
                     p,
                     value,
-                    rect(right - 46., row.y, 48., h),
+                    rect(right - limit, row.y, limit + 2., h),
                     13.,
                     600,
                     LIME.alpha(a),

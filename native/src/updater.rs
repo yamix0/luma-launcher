@@ -42,6 +42,14 @@ fn version(text: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(numbers)
 }
 
+// A stable release supersedes an RC with the same numeric version.
+fn newer_stable(next: [u32; 3], current: &str) -> bool {
+    let (base, rc) = current
+        .split_once("-rc.")
+        .map_or((current, false), |(v, _)| (v, true));
+    version(base).is_some_and(|installed| next > installed || (rc && next == installed))
+}
+
 fn latest(json: &Value) -> Result<Option<Release>, ()> {
     if json["draft"] != false || json["prerelease"] != false {
         return Ok(None);
@@ -52,7 +60,7 @@ fn latest(json: &Value) -> Result<Option<Release>, ()> {
     let Some(next) = version(tag) else {
         return Ok(None);
     };
-    if next <= version(env!("CARGO_PKG_VERSION")).unwrap() {
+    if !newer_stable(next, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
     let name = format!("Luma-Setup-{tag}-x64.exe");
