@@ -33,7 +33,7 @@ jobs:
           $hashes = @{
             '0.1.6' = '7c2c1b037527b58a066a86f05f917b2075a290bb3f16830cf46e8a1f554abd2f'
             '0.1.7' = 'a8275f018321988b3e6a5f1a0901f4e4b5e2178f84b8d0899b7b3ed4c2a6175d'
-            '0.1.8' = '98352b524214479e4db0464b08dbcd653e744ef7ff0a43710f373231d741210c'
+            '0.1.8' = '92540612c8c073aed10f0d1f8aac8f512279f1fda1d92c996ecde5f4186aa3cc'
           }
           "### Luma $env:FROM to 0.1.8" | Add-Content $env:GITHUB_STEP_SUMMARY
           $files = @{}
@@ -55,7 +55,7 @@ jobs:
           7z e $candidate "-o$env:RUNNER_TEMP" Luma.exe.new -y
           if ($LASTEXITCODE) { throw 'Cannot inspect candidate' }
           $binary = Join-Path $env:RUNNER_TEMP 'Luma.exe.new'
-          if ((Get-FileHash $binary).Hash -ne 'c51a1eda91b11e0239d9349b66c11dbafb2c48ed763d19d05a9281f95b4cdf01') {
+          if ((Get-FileHash $binary).Hash -ne '267b5770e6f1c181bc94cb949f7bf892190870e8c2fc44b4ad1642150c5b8f79') {
             throw 'Unexpected candidate payload'
           }
           $options = @{Native=$candidate; Binary=$binary; CheckLibrary=$true; CheckRestart=$true}
