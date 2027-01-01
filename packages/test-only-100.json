@@ -1,0 +1,13 @@
+{
+  "tag_name": "v1.0.0",
+  "prerelease": false,
+  "draft": false,
+  "assets": [
+    {
+      "digest": "sha256:1dbacf9f6f5a5b52544875aa84d68aac4cbd435a1ac6b6d10b79636e02d8f317",
+      "state": "uploaded",
+      "size": 2806115,
+      "name": "Luma-Setup-1.0.0-x64.exe"
+    }
+  ]
+}
