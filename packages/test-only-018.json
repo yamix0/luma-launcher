@@ -1,0 +1,13 @@
+{
+  "draft": false,
+  "tag_name": "v0.1.8",
+  "prerelease": false,
+  "assets": [
+    {
+      "size": 2794226,
+      "digest": "sha256:92540612c8c073aed10f0d1f8aac8f512279f1fda1d92c996ecde5f4186aa3cc",
+      "state": "uploaded",
+      "name": "Luma-Setup-0.1.8-x64.exe"
+    }
+  ]
+}
