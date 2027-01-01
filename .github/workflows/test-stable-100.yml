@@ -1,0 +1,49 @@
+name: Test RC 1 to 1.0.0 without publishing
+on:
+  push:
+    branches: ['ci/stable-100-*']
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [in-app, uninstall]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Test installed RC 1 and verify user data
+        shell: pwsh
+        env:
+          MODE: ${{ matrix.mode }}
+          LUMA_RUNNER: ${{ runner.environment }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          trap {
+            Write-Host "::error::$($_.Exception.Message) $($_.ScriptStackTrace -replace '[\r\n]+',' ')"
+            exit 1
+          }
+          function Get-Verified($name,$hash) {
+            $path = Join-Path $pwd "packages/$name"
+            if ((Get-FileHash $path).Hash -ne $hash) { throw "Unexpected hash for $name" }
+            return $path
+          }
+          $previous = Get-Verified 'Luma-Setup-1.0.0-rc.1-x64.exe' 'E85D3BA3599244F453B752C64C87909B1941BE10180C779DA9B86BA9DEB2300D'
+          $setup = Get-Verified 'Luma-Setup-1.0.0-x64.exe' '1dbacf9f6f5a5b52544875aa84d68aac4cbd435a1ac6b6d10b79636e02d8f317'
+          7z e $setup "-o$env:RUNNER_TEMP" Luma.exe.new -y
+          if ($LASTEXITCODE) { throw 'Extraction failed' }
+          $binary = Join-Path $env:RUNNER_TEMP 'Luma.exe.new'
+          if ((Get-FileHash $binary).Hash -ne 'C1242AE719B3C5EDD28C70E79BF9F2D46D578019D75F4A814CFA77ED6A996C5B' -or
+              (Get-Item $binary).VersionInfo.ProductVersion -ne '1.0.0' -or
+              (Get-Item $setup).VersionInfo.ProductVersion -ne '1.0.0') { throw 'Unexpected stable payload' }
+          $options = @{Native=$setup; Binary=$binary; Previous=$previous; CheckLibrary=$true; CheckRestart=$true}
+          if ($env:MODE -eq 'in-app') {
+            $options.TestClient = Get-Verified 'test-client-rc1.exe' '398A899D3AB9876C2A3D91DEFA080E3224A915BC34590012326BC8C363AAA1B6'
+          } else {
+            $options.CheckRemoval = $true
+          }
+          ./native/tests/upgrade.ps1 @options

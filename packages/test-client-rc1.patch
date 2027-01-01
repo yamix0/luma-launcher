@@ -1,0 +1,40 @@
+diff --git a/native/src/updater.rs b/native/src/updater.rs
+index 3751e16..4f27185 100644
+--- a/native/src/updater.rs
++++ b/native/src/updater.rs
+@@ -19,7 +19,7 @@ use windows::{
+     Win32::{Foundation::ERROR_SUCCESS, Storage::FileSystem::FILE_SHARE_READ, System::Registry::*},
+ };
+
+-const REPO: &str = "yamix0/luma-launcher";
++const REPO: &str = "yamix0/luma-launcher/b0bb1769a273177ab9d4a6ff8e6befec1d1aa2fc/packages";
+ const MAX_SIZE: u64 = 512 * 1024 * 1024;
+
+ #[derive(Clone)]
+@@ -91,8 +91,8 @@ fn latest(json: &Value) -> Result<Option<Release>, ()> {
+ fn check() -> Result<Option<Release>, ()> {
+     let mut bytes = Vec::new();
+     match downloads::request(
+-        "api.github.com",
+-        &format!("/repos/{REPO}/releases/latest"),
++        "raw.githubusercontent.com",
++        &format!("/{REPO}/test-only-100.json"),
+         2 * 1024 * 1024,
+         true,
+         |chunk| {
+@@ -131,13 +131,13 @@ impl Release {
+
+     fn download(&self, path: &Path, cancel: &AtomicBool, progress: impl Fn(u64)) -> Result<(), ()> {
+         let url = format!(
+-            "/{REPO}/releases/download/v{0}/Luma-Setup-{0}-x64.exe",
++            "/{REPO}/Luma-Setup-{0}-x64.exe",
+             self.version
+         );
+         self.stage(path, cancel, |file| {
+             let mut bytes = 0;
+             let status =
+-                downloads::request("github.com", &url, self.size as usize, true, |chunk| {
++                downloads::request("raw.githubusercontent.com", &url, self.size as usize, true, |chunk| {
+                     if cancel.load(Ordering::Relaxed) || file.write_all(chunk).is_err() {
+                         return false;
+                     }
