@@ -61,6 +61,26 @@ public static class Removal {
   [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
   static extern bool CredRead(string target,int type,int flags,out IntPtr cred);
   [DllImport("advapi32.dll")] static extern void CredFree(IntPtr cred);
+  [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+  struct Credential {
+    public uint Flags,Type;
+    public string Target,Comment;
+    public System.Runtime.InteropServices.ComTypes.FILETIME Time;
+    public int Size;
+    public IntPtr Blob;
+    public uint Persist,Count;
+    public IntPtr Attributes,Alias,User;
+  }
+  [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+  static extern bool CredWrite(ref Credential cred,int flags);
+  public static void Seed() {
+    const string sample = "synthetic-runner-fixture";
+    var c=new Credential { Type=1, Target="Luma Launcher/SteamGridDB", Persist=2,
+      Size=sample.Length, Blob=Marshal.StringToHGlobalAnsi(sample) };
+    try {
+      if(!CredWrite(ref c,0)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    } finally { Marshal.FreeHGlobal(c.Blob); }
+  }
   public static bool HasKey() {
     IntPtr cred;
     if (CredRead("Luma Launcher/SteamGridDB",1,0,out cred)) { CredFree(cred); return true; }
@@ -72,7 +92,7 @@ public static class Removal {
 
 function Initialize-RemovalFixture {
   if ([Removal]::HasKey()) { throw 'Refusing to replace existing key' }
-  cmdkey.exe '/generic:Luma Launcher/SteamGridDB' /user:Luma /pass:synthetic-runner-fixture
+  [Removal]::Seed()
   if (![Removal]::HasKey()) { throw 'Could not create test key' }
   Copy-Item "$profilePath/games.json" "$profilePath/games.json.before-native-1.bak"
   Copy-Item "$profilePath/settings.json" "$profilePath/settings.json.before-s9.bak"
