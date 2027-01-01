@@ -11,6 +11,10 @@ pub enum Choice {
     Exit,
     Tray,
     Force,
+    Notes,
+    Update,
+    Restart,
+    Later,
 }
 const BUTTONS: [(Choice, &str); 3] = [
     (Choice::Cancel, "Cancel"),
@@ -39,6 +43,7 @@ impl Layout {
 #[derive(Default)]
 pub struct Prompt {
     force: Option<String>,
+    update: Option<(String, String, bool)>,
     open: bool,
     island: Island,
     focus: usize,
@@ -46,7 +51,8 @@ pub struct Prompt {
 }
 impl Prompt {
     pub fn show(&mut self) {
-        if !self.open {
+        if !self.open || self.update.is_some() {
+            self.update = None;
             self.force = None;
             self.focus = 2;
             self.hover = None;
@@ -54,13 +60,48 @@ impl Prompt {
         }
     }
     pub fn show_force(&mut self, title: &str, pid: u32) {
+        self.update = None;
         self.force = Some(format!("{title}   ·   PID {pid}"));
         self.hover = None;
         self.focus = 0;
         self.open = true;
     }
+    pub fn show_update(&mut self, version: &str, size: u64, ready: bool) {
+        self.force = None;
+        self.update = Some((
+            format!("Luma {version} is available"),
+            if ready {
+                "Download verified. Luma will restart after installation.".into()
+            } else {
+                format!(
+                    "Download {:.1} MB now. You choose when to restart.",
+                    size as f64 / 1_000_000.
+                )
+            },
+            ready,
+        ));
+        self.focus = 0;
+        self.hover = None;
+        self.open = true;
+    }
+    pub fn is_update(&self) -> bool {
+        self.open && self.update.is_some()
+    }
+
     fn buttons(&self) -> &'static [(Choice, &'static str)] {
-        if self.force.is_some() {
+        if matches!(self.update, Some((_, _, true))) {
+            &[
+                (Choice::Later, "Remind me later"),
+                (Choice::Notes, "Release notes"),
+                (Choice::Restart, "Install & restart"),
+            ]
+        } else if self.update.is_some() {
+            &[
+                (Choice::Later, "Remind me later"),
+                (Choice::Notes, "Release notes"),
+                (Choice::Update, "Update now"),
+            ]
+        } else if self.force.is_some() {
             &[(Choice::Cancel, "Cancel"), (Choice::Force, "Force quit")]
         } else {
             &BUTTONS
@@ -68,6 +109,22 @@ impl Prompt {
     }
     fn layout(&self, w: f32, h: f32) -> Layout {
         let mut l = Layout::new(w, h);
+        if self.update.is_some() {
+            let width = (w - 32.).min(524.);
+            let area = rect((w - width) / 2., (h - 220.) / 2., width, 220.);
+            let bw = (width - 68.) / 3.;
+            return Layout {
+                area,
+                buttons: std::array::from_fn(|i| {
+                    rect(
+                        area.x + 24. + i as f32 * (bw + 10.),
+                        area.bottom() - 65.,
+                        bw,
+                        40.,
+                    )
+                }),
+            };
+        }
         if self.force.is_some() {
             l.buttons[1] = l.buttons[2];
         }
@@ -143,7 +200,9 @@ impl Prompt {
         p.layer(panel.rows, (1. - panel.rows) * 6., || {
             p.brand(rect(a.x + 28., a.y + 29., 30., 23.), rgb(0xffd8d1));
             p.text(
-                if self.force.is_some() {
+                if let Some((title, _, _)) = &self.update {
+                    title
+                } else if self.force.is_some() {
                     "Force quit game?"
                 } else {
                     "Close Luma?"
@@ -165,7 +224,9 @@ impl Prompt {
                 );
             }
             p.text(
-                if self.force.is_some() {
+                if let Some((_, description, _)) = &self.update {
+                    description
+                } else if self.force.is_some() {
                     "Unsaved progress may be lost. Check the game first."
                 } else {
                     "Minimize to keep Luma running in the system tray."
@@ -181,10 +242,23 @@ impl Prompt {
                 rgb(0xc1c1d3),
                 false,
             );
+            if self.update.is_some() {
+                p.text(
+                    "Remind me later pauses this alert for 24 hours.",
+                    rect(a.x + 28., a.y + 95., a.w - 56., 25.),
+                    13.,
+                    450,
+                    rgb(0xaaa6bd),
+                    false,
+                );
+            }
             for (i, (choice, label)) in self.buttons().iter().enumerate() {
                 let b = l.buttons[i];
                 let over = self.hover == Some(i);
-                let primary = matches!(choice, Choice::Tray | Choice::Force);
+                let primary = matches!(
+                    choice,
+                    Choice::Tray | Choice::Force | Choice::Update | Choice::Restart
+                );
                 let disabled = saving && *choice == Choice::Exit;
                 let bg = if primary {
                     if over {
@@ -194,13 +268,16 @@ impl Prompt {
                     }
                 } else if over && !disabled {
                     text.alpha(0.15)
-                } else if *choice == Choice::Exit {
+                } else if matches!(choice, Choice::Exit | Choice::Notes) {
                     text.alpha(0.07)
                 } else {
                     text.alpha(0.)
                 };
                 p.fill(b, 20., bg);
-                if self.focus == i && self.hover.is_none() && (!primary || self.force.is_some()) {
+                if self.focus == i
+                    && self.hover.is_none()
+                    && (!primary || self.force.is_some() || self.update.is_some())
+                {
                     p.stroke(b.inset(-3., -3.), 23., 1.5, accent);
                 }
                 p.text(
@@ -226,6 +303,33 @@ impl Prompt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_prompt_defaults_to_later_and_distinguishes_restart() {
+        let mut prompt = Prompt::default();
+        for (ready, action) in [(false, Choice::Update), (true, Choice::Restart)] {
+            prompt.show_update("1.2.3", 2849000, ready);
+            prompt.tick(false, Instant::now());
+            assert_eq!(prompt.key(VK_RETURN, false), Some(Choice::Later));
+            prompt.key(VK_TAB, false);
+            assert_eq!(prompt.key(VK_RETURN, false), Some(Choice::Notes));
+            prompt.key(VK_RIGHT, false);
+            assert_eq!(prompt.key(VK_RETURN, false), Some(action));
+            for (w, h) in [(684., 420.), (1920., 1080.)] {
+                let layout = prompt.layout(w, h);
+                for (b, c) in layout
+                    .buttons
+                    .into_iter()
+                    .zip([Choice::Later, Choice::Notes, action])
+                {
+                    assert_eq!(prompt.pointer(w, h, b.cx(), b.cy(), true), Some(c));
+                }
+            }
+            prompt.show();
+            assert!(!prompt.is_update());
+            assert_eq!(prompt.key(VK_RETURN, false), Some(Choice::Tray));
+        }
+    }
+
     #[test]
     fn force_quit_defaults_to_cancel_and_requires_an_explicit_choice() {
         let mut prompt = Prompt::default();

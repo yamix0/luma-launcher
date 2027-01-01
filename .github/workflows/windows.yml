@@ -2,7 +2,7 @@ name: Windows installer
 
 on:
   push:
-    branches: [main, 'release-*']
+    branches: [main, 'release-*', 'ci/luma-100-*']
     tags: ['v*']
   pull_request:
     branches: [main]
@@ -94,7 +94,7 @@ jobs:
           retention-days: 14
 
   upgrade:
-    if: startsWith(github.ref, 'refs/heads/release-1.0.0-rc')
+    if: startsWith(github.ref, 'refs/heads/release-') || startsWith(github.ref, 'refs/heads/ci/luma-100-') || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: build
     runs-on: windows-2022
     name: Upgrade ${{ matrix.from }} to ${{ needs.build.outputs.version }}
@@ -102,7 +102,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        from: ['0.1.6', '0.1.7', '0.1.8']
+          from: ['0.1.6', '0.1.7', '0.1.8', '1.0.0-rc.1']
     steps:
       - uses: actions/checkout@v5
         with:
@@ -121,13 +121,16 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $hashes = @{
+            '1.0.0-rc.1' = 'E85D3BA3599244F453B752C64C87909B1941BE10180C779DA9B86BA9DEB2300D'
             '0.1.6' = '7c2c1b037527b58a066a86f05f917b2075a290bb3f16830cf46e8a1f554abd2f'
             '0.1.7' = 'a8275f018321988b3e6a5f1a0901f4e4b5e2178f84b8d0899b7b3ed4c2a6175d'
             '0.1.8' = '92540612c8c073aed10f0d1f8aac8f512279f1fda1d92c996ecde5f4186aa3cc'
           }
           $name = "Luma-Setup-$env:FROM-x64.exe"
           $old = Join-Path $env:RUNNER_TEMP $name
-          $url = if ($env:FROM -eq '0.1.6') {
+          $url = if ($env:FROM -eq '1.0.0-rc.1') {
+            "https://raw.githubusercontent.com/yamix0/luma-launcher/4bc430799403fd2094afd2f985a2967e5de937b0/packages/$name"
+          } elseif ($env:FROM -eq '0.1.6') {
             "https://github.com/yamix0/luma-launcher/releases/download/v0.1.6/$name"
           } else {
             "https://raw.githubusercontent.com/yamix0/luma-launcher/461aa914d27dc3167c0f03fbf69e6c15f5eb399f/packages/$name"
@@ -137,7 +140,7 @@ jobs:
             throw "Unexpected original package $name"
           }
           $setup = Get-Item "dist/Luma-Setup-$env:VERSION-x64.exe"
-          if ($env:VERSION -notmatch '^1\.0\.0-rc\.[1-9]\d*$' -or $setup.VersionInfo.ProductVersion -ne $env:VERSION -or
+          if ($setup.VersionInfo.ProductVersion -ne $env:VERSION -or
               (Get-FileHash $setup).Hash -ne $env:EXPECTED) { throw 'Unexpected candidate installer' }
           7z e $setup.FullName "-o$env:RUNNER_TEMP" Luma.exe.new -y
           if ($LASTEXITCODE) { throw 'Candidate extraction failed' }
@@ -150,9 +153,38 @@ jobs:
           if ($env:FROM -eq '0.1.6') { $options.Electron = $old } else { $options.Previous = $old }
           ./native/tests/upgrade.ps1 @options
 
+  island:
+    needs: build
+    if: "!contains(needs.build.outputs.version, '-') && (startsWith(github.ref, 'refs/heads/ci/luma-100-') || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')"
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: Luma-Windows-x64
+          path: dist
+      - name: Test current Island against the candidate on a local feed
+        shell: pwsh
+        env:
+          EXPECTED: ${{ needs.build.outputs.digest }}
+          PAYLOAD: ${{ needs.build.outputs.binary }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-Item dist/Luma-Setup-*-x64.exe
+          if ((Get-FileHash $setup).Hash -ne $env:EXPECTED) {throw 'Wrong installer'}
+          7z e $setup.FullName "-o$env:RUNNER_TEMP" Luma.exe.new -y
+          if ($LASTEXITCODE -or (Get-FileHash "$env:RUNNER_TEMP/Luma.exe.new").Hash -ne $env:PAYLOAD) {throw 'Wrong payload'}
+          $old = Join-Path $env:RUNNER_TEMP 'Luma-Setup-1.0.0-rc.1-x64.exe'
+          Invoke-WebRequest "https://raw.githubusercontent.com/yamix0/luma-launcher/4bc430799403fd2094afd2f985a2967e5de937b0/packages/Luma-Setup-1.0.0-rc.1-x64.exe" -OutFile $old -MaximumRetryCount 2
+          if ((Get-FileHash $old).Hash -ne 'E85D3BA3599244F453B752C64C87909B1941BE10180C779DA9B86BA9DEB2300D') {throw 'Unexpected RC client'}
+          ./native/tests/island-feed.ps1 -Setup $setup.FullName -Previous $old
+
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(needs.build.outputs.version, '-')
-    needs: build
+    needs: [build, upgrade, island]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -164,6 +196,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo '${{ needs.build.outputs.digest }}  Luma-Setup-${{ needs.build.outputs.version }}-x64.exe' | sha256sum --check
           sha256sum --check *.sha256
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Luma $GITHUB_REF_NAME" --generate-notes Luma-Setup-*.exe Luma-Setup-*.sha256

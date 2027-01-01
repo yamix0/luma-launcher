@@ -123,11 +123,17 @@ fn checking_does_not_cancel_or_download() {
         wake: |_| {},
         handle: 0,
     };
-    updater.check();
+    updater.refresh();
+    assert!(updater.offer().is_none());
     assert!(!cancel.load(Ordering::Relaxed));
     updater.activate(&updater.label());
     assert!(cancel.load(Ordering::Relaxed));
     updater.state = State::Available(latest(&fixture()).unwrap().unwrap());
+    assert_eq!(updater.offer(), Some(("1.2.3", 3)));
+    assert_eq!(
+        updater.release_notes().unwrap(),
+        format!("https://github.com/{REPO}/releases/tag/v1.2.3")
+    );
     updater.check();
     assert!(matches!(updater.state, State::Available(_)));
 }
@@ -172,4 +178,26 @@ fn rechecks_before_install_and_blocks_busy_sessions() {
 fn github_release_lookup() {
     let result = check().expect("GitHub release lookup");
     println!("Latest eligible update: {:?}", result.map(|r| r.version));
+}
+
+#[test]
+fn failed_refresh_preserves_only_verified_installer() {
+    let path = temp_path();
+    let r = latest(&fixture()).unwrap().unwrap();
+    fs::write(&path, b"abc").unwrap();
+    assert!(matches!(
+        Updater::checked(Err(()), Some(r.clone()), &path),
+        State::Ready(_)
+    ));
+    assert!(matches!(
+        Updater::checked(Ok(None), Some(r.clone()), &path),
+        State::Current
+    ));
+    fs::write(&path, b"xyz").unwrap();
+    assert!(matches!(
+        Updater::checked(Err(()), Some(r), &path),
+        State::Failed
+    ));
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(path.parent().unwrap()).unwrap();
 }

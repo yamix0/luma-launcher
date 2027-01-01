@@ -243,6 +243,13 @@ Section "Luma"
   ${EndIf}
 
   WriteRegStr HKCU "${INSTALL}" "InstallLocation" "$INSTDIR"
+  ; Only a fresh installation with no profile can offer automatic onboarding.
+  DeleteRegValue HKCU "${INSTALL}" "InitialSetup"
+  ${If} $Previous == ""
+  ${AndIfNot} ${FileExists} "$APPDATA\Luma\games.json"
+  ${AndIfNot} ${FileExists} "$APPDATA\Luma\settings.json"
+    WriteRegDWORD HKCU "${INSTALL}" "InitialSetup" 1
+  ${EndIf}
   WriteRegStr HKCU "${INSTALL}" "ShortcutName" "Luma"
   WriteRegStr HKCU "${UNINSTALL}" "DisplayName" "Luma ${VERSION}"
   WriteRegStr HKCU "${UNINSTALL}" "DisplayVersion" "${VERSION}"

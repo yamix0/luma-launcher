@@ -1,4 +1,5 @@
 use crate::files::{directory, key, real};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashSet,
     env, fs,
@@ -66,7 +67,7 @@ fn reg_value(parent: HKEY, sub: &str, name: &str) -> Option<String> {
     )
 }
 
-fn registry(out: &mut Hints) {
+fn registry(out: &mut Hints, stop: &AtomicBool) {
     for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
             let mut h = HKEY::default();
@@ -83,6 +84,9 @@ fn registry(out: &mut Hints) {
                 continue;
             }
             for i in 0..8192 {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
                 let mut buf = [0u16; 256];
                 let mut len = buf.len() as u32;
                 if unsafe {
@@ -142,21 +146,24 @@ fn shortcut(path: &Path) -> windows::core::Result<PathBuf> {
 }
 #[cfg(test)]
 pub(super) fn links(out: &mut Hints, dirs: Vec<PathBuf>) {
-    links_cached(out, dirs, &crate::Cache::default());
+    links_cached(out, dirs, &crate::Cache::default(), &AtomicBool::new(false));
 }
-fn links_cached(out: &mut Hints, mut dirs: Vec<PathBuf>, cache: &crate::Cache) {
+fn links_cached(out: &mut Hints, mut dirs: Vec<PathBuf>, cache: &crate::Cache, stop: &AtomicBool) {
     if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
         return;
     }
     let mut seen = HashSet::new();
     while let Some(dir) = dirs.pop() {
-        if seen.len() >= 2048 {
+        if stop.load(Ordering::Relaxed) || seen.len() >= 2048 {
             break;
         }
         if !seen.insert(key(&dir)) || !directory(&dir) {
             continue;
         }
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             let Ok(meta) = entry.metadata() else { continue };
             if !real(&meta) {
                 continue;
@@ -214,12 +221,18 @@ fn links_cached(out: &mut Hints, mut dirs: Vec<PathBuf>, cache: &crate::Cache) {
         CoUninitialize();
     }
 }
-pub(super) fn saved_shortcuts(records: &[serde_json::Value]) -> Vec<(usize, PathBuf)> {
+pub(super) fn saved_shortcuts(
+    records: &[serde_json::Value],
+    stop: &AtomicBool,
+) -> Vec<(usize, PathBuf)> {
     let mut targets = Vec::new();
     if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
         return targets;
     }
     for (i, record) in records.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         let Some(path) = record["file"].as_str().map(Path::new) else {
             continue;
         };
@@ -240,10 +253,13 @@ pub(super) fn saved_shortcuts(records: &[serde_json::Value]) -> Vec<(usize, Path
     }
     targets
 }
-fn locations(include_missing: bool) -> Hints {
+fn locations(include_missing: bool, stop: &AtomicBool) -> Hints {
     let mut out = Hints::default();
     let drives = unsafe { GetLogicalDrives() };
     for i in 0..26 {
+        if stop.load(Ordering::Relaxed) {
+            return out;
+        }
         if drives & (1 << i) == 0 {
             continue;
         }
@@ -281,7 +297,7 @@ fn locations(include_missing: bool) -> Hints {
             }
         }
     }
-    registry(&mut out);
+    registry(&mut out, stop);
     out
 }
 fn shortcut_dirs() -> Vec<PathBuf> {
@@ -296,12 +312,23 @@ fn shortcut_dirs() -> Vec<PathBuf> {
     .collect()
 }
 pub fn watch_roots() -> Vec<PathBuf> {
-    let mut roots = locations(true).roots;
+    let mut roots = locations(true, &AtomicBool::new(false)).roots;
     roots.extend(shortcut_dirs());
     roots
 }
-pub(super) fn system(cache: &crate::Cache) -> Hints {
-    let mut out = locations(false);
-    links_cached(&mut out, shortcut_dirs(), cache);
+pub(super) fn system(
+    cache: &crate::Cache,
+    installed: bool,
+    shortcuts: bool,
+    stop: &AtomicBool,
+) -> Hints {
+    let mut out = if installed {
+        locations(false, stop)
+    } else {
+        Hints::default()
+    };
+    if shortcuts {
+        links_cached(&mut out, shortcut_dirs(), cache, stop);
+    }
     out
 }

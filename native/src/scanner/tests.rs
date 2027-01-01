@@ -259,6 +259,27 @@ fn merge_store_registry_and_shortcut_evidence_without_importing() {
         epic,
         roots: vec![],
     };
+    for (steam, epic, count) in [
+        (true, false, 1),
+        (false, true, 1),
+        (false, false, 0),
+        (true, true, 2),
+    ] {
+        let selected = discover_selected(
+            &locations,
+            &Library::default(),
+            &Cache::default(),
+            &[],
+            Sources {
+                steam,
+                epic,
+                installed: false,
+                shortcuts: false,
+            },
+            &AtomicBool::new(false),
+        );
+        assert_eq!(selected["installations"].as_array().unwrap().len(), count);
+    }
     let report = combine(&locations, &Library::read(&file).unwrap(), hints);
     let rows = report["installations"].as_array().unwrap();
     assert_eq!(rows.len(), 3, "{rows:#?}");
@@ -725,4 +746,32 @@ fn scan_many_respects_nested_exclusions_without_hiding_siblings() {
     let games = report["installations"].as_array().unwrap();
     assert_eq!(games.len(), 2, "{report}");
     assert!(!report.to_string().contains("Star.exe"));
+}
+
+#[test]
+fn cancelled_preview_skips_manifest_and_availability_work() {
+    let f = Fixture::new();
+    f.unity("Steam/steamapps/common/Demo", "Demo");
+    f.put(
+        "Steam/steamapps/appmanifest_42.acf",
+        br#""AppState" { "appid" "42" "installdir" "Demo" "name" "Demo" "StateFlags" "4" }"#,
+    );
+    let locations = Locations {
+        steam: f.0.join("Steam"),
+        epic: PathBuf::new(),
+        roots: vec![],
+    };
+    let stop = AtomicBool::new(true);
+    assert!(stores::scan_cached(&locations, &Cache::default(), &stop).is_empty());
+    let path = f.put("games.json", br#"[{"id":"test","file":"missing.exe"}]"#);
+    assert_eq!(
+        Library::read_until(&path, &stop).err().unwrap().kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    assert!(Library::read(&path).unwrap().availability(&stop).is_empty());
+    stop.store(false, Ordering::Relaxed);
+    assert_eq!(
+        stores::scan_cached(&locations, &Cache::default(), &stop).len(),
+        1
+    );
 }

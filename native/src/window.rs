@@ -38,6 +38,52 @@ enum FileChoice {
     Launcher,
     Watch,
 }
+const LIBRARY_READY: u32 = WM_APP + 9;
+enum LibraryEvent {
+    Loaded(std::io::Result<(Vec<library::Game>, Option<String>)>),
+    Checked(Vec<(usize, PathBuf, Option<bool>)>),
+}
+fn read_in_background(path: PathBuf, handle: isize) -> std::sync::mpsc::Receiver<LibraryEvent> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let send = |event| {
+            tx.send(event).is_ok()
+                && unsafe {
+                    PostMessageW(
+                        Some(HWND(handle as *mut _)),
+                        LIBRARY_READY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                    .is_ok()
+                }
+        };
+        let loaded = library::load_records(&path, true);
+        let paths: Vec<_> = loaded
+            .as_ref()
+            .map(|(games, _)| games.iter().map(|g| g.file.clone()).collect())
+            .unwrap_or_default();
+        if !send(LibraryEvent::Loaded(loaded)) {
+            return;
+        }
+        // Recent games are sorted first. Publish early results without waiting for the entire disk.
+        let mut batch = Vec::new();
+        for (i, path) in paths.into_iter().enumerate() {
+            let installed = path.try_exists().ok();
+            batch.push((i, path, installed));
+            if (i == 0 || batch.len() == 32)
+                && !send(LibraryEvent::Checked(std::mem::take(&mut batch)))
+            {
+                return;
+            }
+        }
+        if !batch.is_empty() {
+            send(LibraryEvent::Checked(batch));
+        }
+    });
+    rx
+}
+
 const IMAGES: u32 = WM_APP + 1;
 const BENCH: u32 = WM_APP + 2;
 const WAKE: u32 = WM_APP + 3;
@@ -48,6 +94,20 @@ const SAVED: u32 = WM_APP + 7;
 const HIDE_AFTER_LAUNCH: usize = 4;
 const MOUSE_LEAVE: u32 = 0x02A3;
 const TICK: usize = 1;
+const UPDATE_REMINDER: usize = 5;
+const DAY: u64 = 24 * 60 * 60;
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn reminder_delay(saved: Option<&(String, u64)>, version: &str, now: u64) -> u64 {
+    saved
+        .filter(|(v, _)| v == version)
+        .map_or(0, |(_, until)| until.saturating_sub(now).min(DAY))
+}
 const CHECK_UPDATES: usize = 2;
 const ANIMATION: usize = 3;
 const TITLE: windows::core::PCWSTR = w!("Luma  •  Library");
@@ -95,7 +155,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
         WM_SIZE | WM_CLOSE | WM_TIMER | WM_MOUSEMOVE | MOUSE_LEAVE | WM_LBUTTONDOWN
         | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_KEYDOWN | WM_CHAR | IMAGES | BENCH | TRAY | SCAN
-        | UPDATE | SAVED | ART_FOUND => {
+        | UPDATE | SAVED | ART_FOUND | LIBRARY_READY => {
             EVENTS.with(|events| events.borrow_mut().push_back((msg, w, l)));
             // GetMessageW can deliver a sent resize without returning to the loop.
             if msg == WM_SIZE || msg == WM_CLOSE {
@@ -181,6 +241,8 @@ pub struct App {
     hero: crate::hero::Hero,
     scanner: Scanner,
     updater: Option<crate::updater::Updater>,
+    announced: Option<(String, bool)>,
+    reminder: Option<(String, u64)>,
     scale: f32,
     high_surrogate: Option<u16>,
     profile: Profile,
@@ -194,6 +256,7 @@ pub struct App {
     icon: HICON,
     auto_return: bool,
     finding: bool,
+    loading: bool,
 }
 
 impl App {
@@ -256,8 +319,13 @@ impl App {
             self.press = None;
         }
         let now = Instant::now();
-        self.view.sync_islands(self.effects.island, now);
+        let motion = self.effects.island && (!self.view.guide.open || self.view.guide.draft.motion);
+        self.view.sync_islands(motion, now);
         self.view.tick_islands(now);
+        // A closing overlay may have released the last blocker on this frame.
+        if !self.loading && self.notify_update() {
+            self.view.close_prompt.tick(motion, now);
+        }
         let v = &self.view;
         let selected = v.shown.get(v.selected).copied();
         let ids = v.visible_ids();
@@ -283,6 +351,126 @@ impl App {
         })
     }
 
+    fn open_guide(&mut self, first: bool) {
+        if self.session.is_some()
+            || self.view.review.blocks()
+            || self.writer.busy()
+            || self.scanner.saving
+        {
+            self.view.error = Some("Finish the current task first.".into());
+            return;
+        }
+        self.view.menu = None;
+        self.view.clear_pointer();
+        self.view.focused = false;
+        self.view.error = None;
+        self.scroll_target = None;
+        self.view.guide.start(&self.profile, first);
+        self.art.set_online(false);
+    }
+    fn finish_guide(&mut self, apply: bool) {
+        let guide = &mut self.view.guide;
+        guide.finish();
+        guide.tips = self.profile.tips;
+        self.art.set_online(self.profile.online);
+        if apply {
+            self.view.show_all(self.profile.grid);
+        }
+        self.view.clear_pointer();
+    }
+    fn guide_action(&mut self, action: crate::welcome::Action) {
+        use crate::settings::Change;
+        use crate::welcome::{Action::*, Step};
+        let g = &mut self.view.guide;
+        if !g.open || g.saving {
+            return;
+        }
+        self.view.error = None;
+        if action == Skip || (action == Next && g.step == Step::Done) {
+            if action == Skip && !g.draft.first {
+                self.finish_guide(false);
+                return;
+            }
+            let change = if action == Skip {
+                Change::SkipSetup
+            } else {
+                Change::Setup(g.draft)
+            };
+            self.change_setting(change);
+            self.view.guide.saving = self.view.settings.saving;
+            return;
+        }
+        match action {
+            Skip => unreachable!(),
+            Next if g.step == Step::Scan => {
+                if self.scanner.busy {
+                    g.status = "A scan is already running. Try again shortly.".into();
+                    return;
+                }
+                let [steam, epic, installed, shortcuts] = g.sources;
+                if !g.sources.contains(&true) {
+                    g.status = "Choose a source or select Not now.".into();
+                    return;
+                }
+                self.view.review.begin(false);
+                self.scanner.setup_scan(
+                    self.profile.clone(),
+                    luma_native::Sources {
+                        steam,
+                        epic,
+                        installed,
+                        shortcuts,
+                    },
+                );
+            }
+            Next | Later => g.advance(false),
+            Back => g.advance(true),
+            Hero | Grid => g.draft.grid = action == Grid,
+            Motion => g.draft.motion = !g.draft.motion,
+            Fullscreen => g.draft.fullscreen = !g.draft.fullscreen,
+            Source(i) => {
+                g.sources[i] = !g.sources[i];
+                g.status.clear();
+            }
+            Watch => g.draft.watch = !g.draft.watch,
+            Folder => self.pick_folder(false),
+            Online => g.draft.online = !g.draft.online,
+            Key => self.open_gallery(None),
+            Link => {
+                if unsafe {
+                    windows::Win32::UI::Shell::ShellExecuteW(
+                        Some(self.hwnd),
+                        w!("open"),
+                        w!("https://www.steamgriddb.com/profile/preferences/api"),
+                        None,
+                        None,
+                        SW_SHOWNORMAL,
+                    )
+                }
+                .0 as isize
+                    <= 32
+                {
+                    g.status = "Could not open SteamGridDB.".into();
+                }
+            }
+        }
+    }
+    fn guide_key(&mut self, key: u16) {
+        use crate::welcome::Action;
+        let g = &mut self.view.guide;
+        match VIRTUAL_KEY(key) {
+            VK_ESCAPE => self.guide_action(Action::Skip),
+            VK_BACK if g.step != crate::welcome::Step::Intro => self.guide_action(Action::Back),
+            VK_RETURN | VK_SPACE => {
+                let action = g.focus;
+                self.guide_action(action);
+            }
+            VK_TAB => g.cycle(unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 }),
+            VK_UP | VK_LEFT => g.cycle(true),
+            VK_DOWN | VK_RIGHT => g.cycle(false),
+            _ => (),
+        }
+    }
     fn key(&mut self, key: u16) -> bool {
         if self.view.gallery.blocks() {
             match VIRTUAL_KEY(key) {
@@ -297,17 +485,30 @@ impl App {
             let v = &mut self.view;
             match VIRTUAL_KEY(key) {
                 VK_ESCAPE if !v.review.saving() => {
-                    self.scanner.cancel_deep();
+                    self.scanner.cancel_preview();
                     v.review.dismiss();
                     v.scan_status = None;
                     if self.scanner.pending && !self.scanner.busy {
                         self.background_scan();
                     }
                 }
-                VK_UP => v.review.scroll(v.width, v.height, -1),
-                VK_DOWN => v.review.scroll(v.width, v.height, 1),
+                VK_UP | VK_DOWN => v.review.focus_row(v.width, v.height, key == VK_DOWN.0),
+                VK_RETURN | VK_SPACE | VK_F2 => {
+                    let confirm =
+                        key == VK_RETURN.0 && unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+                    if let Some(b) =
+                        v.review
+                            .keyboard_target(v.width, v.height, confirm, key == VK_F2.0)
+                    {
+                        self.click(b.cx(), b.cy());
+                    }
+                }
                 _ => {}
             }
+            return true;
+        }
+        if self.view.guide.blocks() {
+            self.guide_key(key);
             return true;
         }
         if self.view.editor.is_some() {
@@ -443,7 +644,7 @@ impl App {
             self.view.gallery.character(unit);
             return true;
         }
-        if self.view.review.blocks() {
+        if self.view.review.blocks() || self.view.guide.blocks() {
             return false;
         }
         let v = &mut self.view;
@@ -542,7 +743,7 @@ impl App {
         if v.review.blocks() {
             match v.review.click(v.width, v.height, x, y) {
                 Action::Cancel => {
-                    self.scanner.cancel_deep();
+                    self.scanner.cancel_preview();
                     v.review.dismiss();
                     v.scan_status = None;
                     if self.scanner.pending && !self.scanner.busy {
@@ -562,6 +763,22 @@ impl App {
             }
             return;
         }
+        if v.guide.blocks() {
+            if let Some(action) = v.guide.hit(v.width, v.height, x, y) {
+                self.guide_action(action);
+            }
+            return;
+        }
+        if v.menu.is_none() && v.editor.is_none() {
+            if let Some(mask) = v.guide.dismiss_hit(v.width, v.height, x, y) {
+                if mask != 0 && !v.settings.saving {
+                    v.guide.tip = None;
+                    self.change_setting(crate::settings::Change::DismissTips(mask));
+                }
+                return;
+            }
+        }
+        v.guide.tip = None;
         if v.editor.is_some() {
             let r = v.editor_rect();
             let save = rect(r.right() - 128., r.bottom() - 56., 104., 36.);
@@ -1167,7 +1384,105 @@ impl App {
         }
     }
 
+    fn notify_update(&mut self) -> bool {
+        let Some(updater) = self.updater.as_ref() else {
+            return false;
+        };
+        let Some((version, size)) = updater.offer() else {
+            return false;
+        };
+        let ready = updater.ready_to_install();
+        if self
+            .announced
+            .as_ref()
+            .is_some_and(|(v, r)| v == version && *r == ready)
+        {
+            return false;
+        }
+        let v = &mut self.view;
+        if self.minimized
+            || self.tray.is_some()
+            || self.closing
+            || self.session.is_some()
+            || self.scanner.busy
+            || self.writer.busy()
+            || self.finding
+            || v.focused
+            || v.guide.blocks()
+            || v.review.blocks()
+            || v.gallery.blocks()
+            || v.editor.is_some()
+            || v.menu.is_some()
+            || v.close_prompt.blocks()
+        {
+            return false;
+        }
+        let delay = reminder_delay(self.reminder.as_ref(), version, unix_seconds());
+        if delay > 0 {
+            if unsafe { SetTimer(Some(self.hwnd), UPDATE_REMINDER, delay as u32 * 1000, None) } != 0
+            {
+                self.announced = Some((version.to_owned(), ready));
+            }
+            return false;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), UPDATE_REMINDER);
+        }
+        self.announced = Some((version.to_owned(), ready));
+        self.scroll_target = None;
+        self.press = None;
+        v.clear_pointer();
+        v.close_prompt.show_update(version, size, ready);
+        true
+    }
+
+    fn choose_update(&mut self, choice: Choice) {
+        let Some(updater) = self.updater.as_ref() else {
+            return;
+        };
+        let Some((version, _)) = updater.offer() else {
+            self.view.close_prompt.dismiss();
+            return;
+        };
+        if choice == Choice::Notes {
+            if let Some(url) = updater.release_notes() {
+                let result = unsafe {
+                    windows::Win32::UI::Shell::ShellExecuteW(
+                        Some(self.hwnd),
+                        w!("open"),
+                        &HSTRING::from(url),
+                        None,
+                        None,
+                        SW_SHOWNORMAL,
+                    )
+                };
+                if result.0 as isize <= 32 {
+                    self.view.close_prompt.dismiss();
+                    self.view.error = Some("Could not open release notes in your browser.".into());
+                }
+            }
+            return;
+        }
+        self.view.close_prompt.dismiss();
+        if matches!(choice, Choice::Update | Choice::Restart) {
+            if (choice == Choice::Restart) != updater.ready_to_install() {
+                return;
+            }
+            self.update_action(false, choice == Choice::Restart);
+        } else {
+            let until = unix_seconds() + DAY;
+            let version = version.to_owned();
+            self.reminder = Some((version.clone(), until));
+            self.announced = None;
+            self.change_setting(crate::settings::Change::RemindUpdate(version, until));
+        }
+    }
+
     fn update(&mut self, check_only: bool) {
+        self.update_action(check_only, false);
+    }
+
+    fn update_action(&mut self, check_only: bool, confirmed_restart: bool) {
         let Some(updater) = self.updater.as_mut() else {
             return;
         };
@@ -1180,6 +1495,7 @@ impl App {
             updater.check();
         } else if let Some(label) = self.view.update_label.as_deref() {
             if updater.ready_to_install()
+                && !confirmed_restart
                 && !(self.view.menu == Some(Menu::Library)
                     && self.view.settings.page == crate::settings::Page::Install)
             {
@@ -1187,7 +1503,7 @@ impl App {
                 self.view.settings.go(crate::settings::Page::Install);
                 return;
             }
-            if updater.ready_to_install() {
+            if updater.ready_to_install() && !confirmed_restart {
                 self.view.settings.go(crate::settings::Page::About);
             }
             updater.activate(label);
@@ -1221,29 +1537,6 @@ impl App {
         let s = &mut self.view.settings;
         self.view.menu = Some(Menu::Library);
         if s.saving {
-            return;
-        }
-        if s.page == Welcome {
-            match i {
-                0 | 1 => {
-                    if i == 0 {
-                        s.grid = !s.grid
-                    } else {
-                        s.reduced = !s.reduced
-                    };
-                    s.switch = Some((i, Instant::now()));
-                }
-                2 | 3 => {
-                    s.finish_scan = Some(i == 2);
-                    let setup = Pref::Setup {
-                        scan: i == 2,
-                        grid: s.grid,
-                        motion: !s.reduced,
-                    };
-                    self.change_setting(setup);
-                }
-                _ => {}
-            }
             return;
         }
         if s.page != Home && i == 0 {
@@ -1306,6 +1599,7 @@ impl App {
             (About, 3) if !s.installed => {}
             (About, 3) | (Install, 1) => self.update(false),
             (About, 4) => s.go(Notes),
+            (About, 5) => self.open_guide(false),
             (Notes, 4) | (About, 2) | (Artwork, 3) => {
                 let path = if s.page == Notes {
                     HSTRING::from("https://github.com/yamix0/luma-launcher/releases")
@@ -1438,6 +1732,9 @@ impl App {
         self.start_scan(true, false);
     }
     fn background_scan(&mut self) {
+        if self.loading || self.view.guide.open || self.view.close_prompt.is_update() {
+            return;
+        }
         self.start_scan(false, false);
     }
     fn start_scan(&mut self, manual: bool, skipped: bool) {
@@ -1487,7 +1784,7 @@ impl App {
                 for game in &mut self.view.games {
                     if let Some((path, installed)) = availability.get(&game.id) {
                         if game.file == *path {
-                            game.installed = *installed;
+                            game.installed = Some(*installed);
                         }
                     }
                 }
@@ -1506,6 +1803,10 @@ impl App {
             Ok(Outcome::Saved(changes)) => {
                 self.view.review.dismiss();
                 let (added, moved) = (changes.added.len(), changes.moved.len());
+                if self.view.guide.open {
+                    self.view.guide.added += added;
+                    self.view.guide.go(crate::welcome::Step::Art);
+                }
                 self.view.scan_status = Some(if added == 0 && moved == 0 {
                     "Library up to date".into()
                 } else {
@@ -1519,7 +1820,7 @@ impl App {
                 for game in &mut self.view.games {
                     if let Some((path, installed)) = status.get(&game.id) {
                         if path == &game.file {
-                            game.installed = *installed;
+                            game.installed = Some(*installed);
                         }
                     }
                 }
@@ -1540,7 +1841,7 @@ impl App {
                     for game in &mut v.games {
                         if let Some(file) = paths.get(&game.id) {
                             game.file = file.clone();
-                            game.installed = true;
+                            game.installed = Some(true);
                         }
                     }
                     v.games.extend(changes.added);
@@ -1601,9 +1902,10 @@ impl App {
                 }
                 Edit::Settings(next) => {
                     self.view.settings.saving = false;
-                    let setup = self.view.settings.finish_scan.take();
+                    let setup = self.view.guide.saving;
+                    self.view.guide.saving = false;
                     if let Some(next) = next {
-                        if setup.is_some()
+                        if setup
                             || next.live != self.profile.live
                             || next.excluded != self.profile.excluded
                             || next.roots != self.profile.roots
@@ -1647,16 +1949,12 @@ impl App {
                             s.switch = Some((index, Instant::now()));
                         }
                         self.profile = *next;
-                        if let Some(scan) = setup {
-                            self.view.menu = None;
-                            self.view.show_all(self.profile.grid);
-                            if scan {
-                                self.scan()
-                            } else {
-                                self.view.menu = Some(Menu::Library);
-                                self.view.settings.folder = 0;
-                                self.view.settings.go(crate::settings::Page::Folders);
+                        self.view.guide.tips = self.profile.tips;
+                        if setup {
+                            if self.view.guide.draft.first && self.updater.is_some() {
+                                crate::settings::complete_setup();
                             }
+                            self.finish_guide(true);
                         }
                     }
                 }
@@ -2004,6 +2302,9 @@ impl App {
     }
 
     fn choose_close(&mut self, choice: Choice) {
+        if self.view.close_prompt.is_update() {
+            return self.choose_update(choice);
+        }
         if let Some(identity) = self.force_pending.take() {
             self.view.close_prompt.dismiss();
             if choice == Choice::Force {
@@ -2021,7 +2322,12 @@ impl App {
         }
         self.view.close_prompt.dismiss();
         match choice {
-            Choice::Cancel | Choice::Force => (),
+            Choice::Cancel
+            | Choice::Force
+            | Choice::Later
+            | Choice::Notes
+            | Choice::Update
+            | Choice::Restart => (),
             Choice::Tray => {
                 self.view.close_prompt = Default::default();
                 self.hide(false);
@@ -2034,7 +2340,7 @@ impl App {
         if self.scanner.saving {
             return;
         }
-        self.scanner.cancel_deep();
+        self.scanner.cancel_preview();
         self.closing = true;
         if let Some(session) = self.session.as_mut() {
             session.stop();
@@ -2072,7 +2378,10 @@ fn draw_scene(
             canvas.clip(v.card_clip());
             v.paint_cards(canvas, art, flight.map(|_| v.selected));
 
-            if let Some(r) = v.outline().filter(|_| flight.is_none()) {
+            if let Some(r) = v
+                .outline()
+                .filter(|_| flight.is_none() && v.guide.card_progress(v.selected) >= 1.)
+            {
                 canvas.stroke(r, 20., 2.5, rgb(0xe8deff));
             }
             canvas.unclip();
@@ -2104,6 +2413,16 @@ fn draw_scene(
     }
     v.paint_menu(canvas);
     v.paint_editor(canvas);
+    if v.guide.blocks() {
+        v.guide.paint(canvas, v, art);
+    } else if v.menu.is_none()
+        && !v.review.blocks()
+        && !v.gallery.blocks()
+        && v.editor.is_none()
+        && !v.close_prompt.blocks()
+    {
+        v.guide.paint_tip(canvas);
+    }
     v.review.paint(canvas, v.width, v.height, v.add);
     if v.gallery.blocks() {
         v.gallery
@@ -2128,16 +2447,38 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut display = None;
     let mut preview_page = crate::settings::Page::Home;
     let mut settings_preview = false;
+    let mut guide_preview = None;
+    let mut update_preview = false;
+    let mut setup_test = false;
     let mut scan_preview = false;
     let mut custom = false;
     while let Some(opt) = args.next() {
-        if opt == "--welcome-preview" || opt == "--about-preview" {
+        if opt == "--setup-test" {
+            setup_test = true;
+            continue;
+        }
+        if let Some(page) = opt
+            .to_str()
+            .and_then(|s| s.strip_prefix("--welcome-preview"))
+        {
+            use crate::welcome::Step::*;
+            guide_preview = Some(match page {
+                "" => Intro,
+                "-style" => Style,
+                "-scan" => Scan,
+                "-art" => Art,
+                "-done" => Done,
+                _ => return Err("Unknown guide preview".into()),
+            });
+            continue;
+        }
+        if opt == "--update-preview" {
+            update_preview = true;
+            continue;
+        }
+        if opt == "--about-preview" {
             settings_preview = true;
-            preview_page = if opt == "--welcome-preview" {
-                crate::settings::Page::Welcome
-            } else {
-                crate::settings::Page::About
-            };
+            preview_page = crate::settings::Page::About;
             continue;
         }
         if opt == "--settings-preview" {
@@ -2198,6 +2539,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if display.is_some() && output.is_none() {
         return Err("--display requires --snapshot".into());
     }
+    if update_preview && output.is_none() {
+        return Err("Use --update-preview with --snapshot".into());
+    }
     if settings_preview && output.is_none() {
         return Err("Use --settings-preview with --snapshot".into());
     }
@@ -2210,7 +2554,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if more_preview && (output.is_none() || grid_mode) {
         return Err("Use --more with --snapshot in library or detail view".into());
     }
-    let (games, warning) = library::read_library(&file)?;
+    if guide_preview.is_some() && output.is_none() {
+        return Err("Welcome previews require --snapshot".into());
+    }
+    if setup_test && !custom {
+        return Err("Use --setup-test with --library".into());
+    }
+    let loading = output.is_none() && benchmark.is_none() && detail.is_none();
+    let (games, warning) = if loading {
+        (Vec::new(), None)
+    } else {
+        library::read_library(&file)?
+    };
     let name = HSTRING::from(format!(
         "Local\\Luma.Native.{}",
         std::hash::BuildHasher::hash_one(
@@ -2239,6 +2594,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (width, height, scale) = size(hwnd)?;
     let renderer = Renderer::new(hwnd)?;
     let handle = hwnd.0 as isize;
+    let startup = loading.then(|| read_in_background(profile.path.clone(), handle));
     let isolated = output.is_some() || benchmark.is_some();
     let updater = if !isolated && !custom {
         crate::updater::Updater::new(
@@ -2252,6 +2608,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    profile.welcome = !updated
+        && !isolated
+        && if updater.is_some() {
+            crate::settings::initial_setup(
+                profile.welcome,
+                matches!(
+                    profile.path.with_file_name("settings.json").try_exists(),
+                    Ok(false)
+                ),
+            )
+        } else {
+            setup_test && custom && profile.welcome
+        };
+    if profile.welcome && !crate::settings::animations_enabled() {
+        profile.motion = false;
+    }
     let scanner = Scanner::new(
         Locations::system(profile.roots.clone()),
         profile.excluded.clone(),
@@ -2268,7 +2640,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     let art = Artwork::new(
         profile.path.with_file_name("art/native"),
-        !isolated && profile.online,
+        !isolated && profile.online && !profile.welcome,
         move || unsafe {
             let _ = PostMessageW(Some(HWND(handle as *mut _)), IMAGES, WPARAM(0), LPARAM(0));
         },
@@ -2288,9 +2660,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let _ = PostMessageW(Some(HWND(handle as *mut _)), SAVED, WPARAM(0), LPARAM(0));
         }),
         closing: false,
+        reminder: profile.update_reminder.clone(),
         profile,
         scanner,
         updater,
+        announced: None,
         hwnd,
         session: None,
         force_pending: None,
@@ -2299,9 +2673,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         tray: None,
         auto_return: false,
         finding: false,
+        loading,
     };
 
     app.view.update_label = app.updater.as_ref().map(|u| u.label());
+    app.view.guide.tips = if isolated { 0 } else { app.profile.tips };
     app.view.settings.profile = Some(app.profile.clone());
     app.view.settings.installed = app.updater.is_some();
     if app.updater.is_some() {
@@ -2324,13 +2700,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("Game not found")?;
         app.view.open_detail(index);
     }
-    if scan_preview {
+    if loading {
+        app.view.scan_status = Some("Loading library…".into());
+    } else if scan_preview {
         app.scan();
-    } else if app.profile.welcome && !isolated {
-        app.view.menu = Some(Menu::Library);
-        app.view.settings.go(crate::settings::Page::Welcome);
-        app.view.settings.reduced = !app.profile.motion;
-        app.view.settings.grid = app.profile.grid;
+    } else if app.profile.welcome {
+        app.open_guide(true);
     } else if app.profile.auto && !isolated {
         app.background_scan();
     }
@@ -2353,6 +2728,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if scan_preview {
                     app.view.sync_islands(false, Instant::now());
                 }
+                if update_preview {
+                    app.view.close_prompt.show_update("1.2.3", 2849000, false);
+                    app.view.sync_islands(false, Instant::now());
+                }
                 if close_preview {
                     app.view.close_prompt.show();
                     app.view.sync_islands(false, Instant::now());
@@ -2364,6 +2743,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some((w, h, dpi)) = display {
                     app.scale = dpi as f32 / 96.;
                     app.view.resize(w as f32 / app.scale, h as f32 / app.scale);
+                    app.view.sync_islands(false, Instant::now());
+                }
+                if let Some(step) = guide_preview {
+                    app.view.guide.start(&app.profile, true);
+                    app.view.guide.go(step);
                     app.view.sync_islands(false, Instant::now());
                 }
                 if settings_preview {
@@ -2422,6 +2806,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             {
                 continue;
             }
+            if app.loading
+                && matches!(
+                    event,
+                    WM_CHAR
+                        | WM_KEYDOWN
+                        | WM_LBUTTONDOWN
+                        | WM_MOUSEMOVE
+                        | WM_MOUSEWHEEL
+                        | WM_MOUSEHWHEEL
+                )
+            {
+                continue;
+            }
+            if app.loading && event == WM_CLOSE {
+                app.close();
+                continue;
+            }
             if app.view.close_prompt.blocks() {
                 let v = &mut app.view;
                 let action = match event {
@@ -2454,6 +2855,42 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             match event {
+                LIBRARY_READY => {
+                    if let Some(rx) = &startup {
+                        for item in rx.try_iter() {
+                            match item {
+                                LibraryEvent::Loaded(result) => {
+                                    let (games, warning) = result?;
+                                    app.view.games = games;
+                                    app.view.filter();
+                                    app.view.scan_status = None;
+                                    app.view.error = warning;
+                                    app.loading = false;
+                                    if app.profile.welcome {
+                                        app.open_guide(true);
+                                    } else if app.profile.auto {
+                                        app.background_scan();
+                                    }
+                                    redraw = true;
+                                }
+                                LibraryEvent::Checked(batch) => {
+                                    for (i, path, status) in batch {
+                                        if let Some(g) = app
+                                            .view
+                                            .games
+                                            .get_mut(i)
+                                            .filter(|g| g.file == path && g.installed.is_none())
+                                        {
+                                            g.installed = status;
+                                            redraw |=
+                                                app.view.shown.get(app.view.selected) == Some(&i);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 WM_SIZE => {
                     let (width, height, scale) = size(hwnd)?;
                     if !app.minimized
@@ -2484,7 +2921,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let x = l.0 as i16 as f32 / app.scale;
                     let y = (l.0 >> 16) as i16 as f32 / app.scale;
                     let v = &app.view;
-                    let button = if v.gallery.blocks()
+                    let button = if v.guide.blocks()
+                        || v.gallery.blocks()
                         || v.review.blocks()
                         || v.editor.is_some()
                         || v.menu.is_some()
@@ -2519,10 +2957,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             (l.0 >> 16) as i16 as f32 / app.scale,
                         ));
                         redraw = true;
-                    } else if app.view.editor.is_none()
-                        && (!app.view.detail || app.view.menu.is_some() || app.session.is_some())
-                        && !app.hero.transitioning()
-                    {
+                    } else if app.view.guide.blocks() {
+                        app.view.guide.pointer = Some((
+                            l.0 as i16 as f32 / app.scale,
+                            (l.0 >> 16) as i16 as f32 / app.scale,
+                        ));
+                        redraw = true;
+                    } else if app.view.editor.is_none() && !app.hero.transitioning() {
                         let mut tracking = TRACKMOUSEEVENT {
                             cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                             dwFlags: TME_LEAVE,
@@ -2531,6 +2972,34 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         };
                         unsafe {
                             let _ = TrackMouseEvent(&mut tracking);
+                        }
+                        let v = &mut app.view;
+                        if v.guide.tips != 0 && v.menu.is_none() && !v.focused {
+                            let x = l.0 as i16 as f32 / app.scale;
+                            let y = (l.0 >> 16) as i16 as f32 / app.scale;
+                            let targets = [
+                                v.field,
+                                v.add,
+                                v.scan,
+                                v.more_button(),
+                                v.play_button(),
+                                v.view_button(),
+                            ];
+                            for (i, b) in targets.into_iter().enumerate() {
+                                let visible = match i {
+                                    0..=2 => !v.detail,
+                                    3 | 4 => !v.shown.is_empty() && (v.detail || !v.all),
+                                    _ => !v.detail && !v.shown.is_empty(),
+                                };
+                                if visible && b.contains(x, y) {
+                                    v.guide.hover_tip(i);
+                                    redraw = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if app.view.detail && app.view.menu.is_none() && app.session.is_none() {
+                            continue;
                         }
                         redraw |= app.view.pointer_move(
                             l.0 as i16 as f32 / app.scale,
@@ -2558,10 +3027,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     app.animate();
                     redraw = true;
                 }
+                WM_TIMER if w.0 == UPDATE_REMINDER => {
+                    unsafe {
+                        let _ = KillTimer(Some(app.hwnd), UPDATE_REMINDER);
+                    }
+                    app.announced = None;
+                    redraw = true;
+                }
                 WM_TIMER if w.0 == CHECK_UPDATES => {
-                    if app.session.is_none() && !app.scanner.busy {
+                    if app.session.is_none()
+                        && !app.scanner.busy
+                        && !app.view.close_prompt.is_update()
+                        && app.view.menu.is_none()
+                    {
                         if let Some(updater) = app.updater.as_mut() {
-                            updater.check();
+                            updater.refresh();
                             app.view.update_label = Some(updater.label());
                             redraw = true;
                         }
@@ -2606,7 +3086,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         redraw = true;
                         continue;
                     }
-                    if app.view.editor.is_some()
+                    if app.view.guide.blocks()
+                        || app.view.editor.is_some()
                         || app.view.detail
                         || app.hero.transitioning()
                         || app.view.switching()
@@ -2635,7 +3116,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             app.manage(id, Change::Downloaded { kind, bytes })
                         }
                         Some(crate::gallery::Action::Key(msg)) => {
-                            app.view.scan_status = Some(msg.into());
+                            if app.view.guide.open {
+                                app.view.guide.status = msg.into();
+                            } else {
+                                app.view.scan_status = Some(msg.into());
+                            }
                             app.art.clear();
                         }
                         None => (),
@@ -2691,6 +3176,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             && !app.closing
             && !app.scanner.busy
             && app.session.is_none()
+            && !app.view.guide.open
+            && !app.view.close_prompt.is_update()
             && !app.view.review.blocks()
         {
             app.background_scan();
@@ -2707,4 +3194,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         CloseHandle(mutex)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    #[test]
+    fn delay_applies_only_to_the_snoozed_version() {
+        let saved = ("1.2.3".to_owned(), 100 + DAY);
+        assert_eq!(reminder_delay(None, "1.2.3", 100), 0);
+        assert_eq!(reminder_delay(Some(&saved), "1.2.3", 100), DAY);
+        assert_eq!(reminder_delay(Some(&saved), "1.2.4", 101), 0);
+        assert_eq!(reminder_delay(Some(&saved), "1.2.3", 100 + DAY), 0);
+    }
 }

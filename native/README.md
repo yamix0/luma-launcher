@@ -23,7 +23,13 @@ Select a card or use the left and right arrows to switch games. Choose View all 
 
 ## Settings Island
 
-On first launch, choose grid or featured view and set reduced motion. **Scan my libraries** opens the review panel and enables discovery. **Start with manual setup** opens the folder list with automatic scanning off. Change the startup view under **Appearance**. Existing profiles keep their settings.
+Only a fresh NSIS installation without a library or settings opens Welcome automatically. To replay it, press F10 and select **About & updates → Show setup guide**.
+
+Choose **Hero** or **Grid**, motion and fullscreen. Select sources for a one-time scan or choose folders and drives for Deep Scan. Review matches before importing. Use the arrow keys to move, Space to select, F2 to change the executable and Ctrl+Enter to confirm. **Not now** continues without scanning.
+
+Choose automatic artwork or keep downloads off. SteamGridDB is optional. **Explore my library** applies your choices. **Skip setup** or Esc discards pending choices. Games already imported and keys explicitly saved stay in place. After setup, hover over library controls and choose **Got it** for one tip or **Dismiss all** for the rest.
+
+Run `./native/tests/management.ps1 -Welcome` and `./native/tests/management.ps1 -WelcomeSkip` with `-Binary` pointing to a release build. Both use temporary profiles and simulate the installer signal.
 
 Use **Library → Scan folders** to save folders or drives and **Excluded folders** to skip entire subtrees. Ctrl-select multiple folders or drives. **Add game → Deep scan saved folders** scans these locations together. Whole drives are only traversed during Deep scan. **Deep scan…** is a one-time selection.
 
@@ -103,6 +109,10 @@ Local JPG, PNG, WebP, GIF, ICO and BMP files are supported. Animated images show
 
 ## Updates and Windows installer
 
+When a newer stable version is available, an Island appears once the library is free. **Release notes** opens the exact GitHub release in your browser. **Update now** downloads the installer. After verification, choose **Install & restart** to apply it. **Remind me later**, Esc and clicking outside postpone this version for 24 hours across restarts. A newer version can still appear during that period. The manual action remains available in **About & updates**.
+
+To preview the notification offline, use `--snapshot update.png --update-preview`. The preview uses a sample version and cannot start an installation.
+
 The installed app checks GitHub Releases at startup and every six hours. F6 and **Check for updates** only check availability. Use the action under the search field to download, cancel or install. Installation requires confirmation. Luma accepts newer stable x64 releases and verifies the installer size and SHA-256 digest before caching it and again before launch. Finish any active game or scan before installing. Portable builds and custom library sessions skip update checks.
 
 Run `./native/build.ps1` from the repository root with NSIS 3 on PATH, or pass `-MakeNsis` with the full path to `makensis.exe`. The script builds the x64 MSVC binary and writes the versioned installer and SHA-256 file to `dist/`. Use the version in `native/Cargo.toml` for release tags.
@@ -162,7 +172,7 @@ For a read-only JSON preview, run `./native/target/release/luma-scan.exe --deep 
 
 ## Discovery and artwork
 
-Press F5 or select Scan libraries in the top-right menu. Choose Scan my libraries on first launch to enable background discovery. Luma honors `auto` for startup, `liveDiscovery` for folder notifications, `roots` for additional folders and `ignored` for skipped paths. If `liveDiscovery` is absent, it follows `auto`. Pending legacy setup (`welcome: true`) suppresses both. The `--snapshot` and `--benchmark` modes disable automatic scans, SQLite caching and internet downloads.
+Press F5 or select Scan libraries in the top-right menu. Enable **Watch for new games after setup** during first launch for background discovery. Luma honors `auto` for startup, `liveDiscovery` for folder notifications, `roots` for additional folders and `ignored` for skipped paths. If `liveDiscovery` is absent, it follows `auto`. Pending legacy setup (`welcome: true`) suppresses both. The `--snapshot` and `--benchmark` modes disable automatic scans, SQLite caching and internet downloads.
 
 Windows file notifications cover game folders and subfolders, store libraries, Start Menu shortcuts and Desktop links. Luma groups installation events until two seconds of quiet, with a 15-second limit per burst. While a game session or preview is active, the next background scan waits. A 30-minute idle reconciliation catches missed changes and refreshes watch locations. A background result appears as a count in the library. Press F5 to review it.
 

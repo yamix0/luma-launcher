@@ -12,11 +12,10 @@ use windows::{
 };
 
 pub enum Change {
-    Setup {
-        scan: bool,
-        grid: bool,
-        motion: bool,
-    },
+    Setup(crate::welcome::Draft),
+    SkipSetup,
+    DismissTips(u8),
+    RemindUpdate(String, u64),
     Flag(&'static str, bool),
     Close(&'static str),
     Folders(&'static str, Vec<PathBuf>, bool),
@@ -44,12 +43,29 @@ pub fn save(library: &Path, change: Change) -> io::Result<()> {
     }
     match change {
         Change::Startup(_) => unreachable!(),
-        Change::Setup { scan, grid, motion } => {
-            data["welcome"] = false.into();
-            data["motion"] = motion.into();
-            data["gridOnStart"] = grid.into();
-            data["auto"] = scan.into();
-            data["liveDiscovery"] = scan.into();
+        Change::Setup(draft) => {
+            if draft.first {
+                data["welcome"] = false.into();
+                data["auto"] = draft.watch.into();
+                data["liveDiscovery"] = draft.watch.into();
+                data["guideTips"] = 63.into();
+            }
+            data["motion"] = draft.motion.into();
+            data["gridOnStart"] = draft.grid.into();
+            data["autoArtwork"] = draft.online.into();
+            data["fullscreen"] = draft.fullscreen.into();
+        }
+        Change::SkipSetup => {
+            if before.is_some() {
+                return Ok(());
+            }
+            data = json!({"welcome":false,"auto":false,"liveDiscovery":false});
+        }
+        Change::RemindUpdate(version, until) => {
+            data["updateReminder"] = json!({"version":version, "until":until});
+        }
+        Change::DismissTips(mask) => {
+            data["guideTips"] = (data["guideTips"].as_u64().unwrap_or(0) & !u64::from(mask)).into();
         }
         Change::Flag(key, value) => {
             if matches!(key, "auto" | "liveDiscovery") {
@@ -113,6 +129,65 @@ pub fn save(library: &Path, change: Change) -> io::Result<()> {
         let _ = fs::remove_file(tmp);
     }
     result
+}
+
+// 1 = fresh install, 2 = interrupted, possibly after an explicit import.
+pub fn initial_setup(empty: bool, no_settings: bool) -> bool {
+    let key = w!("Software\\ac17f462-0e10-5c7e-9f2b-558f1cc0aa62");
+    let name = w!("InitialSetup");
+    let mut value = 0u32;
+    let mut size = 4;
+    unsafe {
+        let ok = RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        ) == ERROR_SUCCESS;
+        if !ok || !pending_setup(value, empty, no_settings) {
+            return false;
+        }
+        if value == 1 {
+            let _ = RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key,
+                name,
+                REG_DWORD.0,
+                Some(2u32.to_le_bytes().as_ptr().cast()),
+                4,
+            );
+        }
+        true
+    }
+}
+
+fn pending_setup(marker: u32, empty: bool, no_settings: bool) -> bool {
+    no_settings && (marker == 2 || (marker == 1 && empty))
+}
+pub fn complete_setup() {
+    unsafe {
+        let _ = RegDeleteKeyValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\ac17f462-0e10-5c7e-9f2b-558f1cc0aa62"),
+            w!("InitialSetup"),
+        );
+    }
+}
+
+pub fn animations_enabled() -> bool {
+    let mut enabled = 1i32;
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut i32).cast()),
+            Default::default(),
+        );
+    }
+    enabled != 0
 }
 
 const RUN: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -215,7 +290,6 @@ impl Fullscreen {
 pub enum Page {
     #[default]
     Home,
-    Welcome,
     Install,
     Notes,
     General,
@@ -230,9 +304,6 @@ pub enum Page {
 }
 #[derive(Default)]
 pub struct Panel {
-    pub grid: bool,
-    pub reduced: bool,
-    pub finish_scan: Option<bool>,
     pub switch: Option<(usize, Instant)>,
     pub travel: f32,
     pub page: Page,
@@ -269,7 +340,7 @@ impl Panel {
     }
     pub fn back(&mut self) -> bool {
         match self.page {
-            Page::Home | Page::Welcome => return false,
+            Page::Home => return false,
             Page::Install | Page::Notes => self.go(Page::About),
             Page::Cache => self.go(Page::Artwork),
             Page::ClearCache => self.go(Page::Cache),
@@ -307,7 +378,6 @@ impl Panel {
             return "Saving…";
         }
         match self.page {
-            Page::Welcome => "Welcome to Luma",
             Page::Notes => "What's new",
             Page::Install => "Restart Luma?",
             Page::Home => "Settings",
@@ -324,12 +394,6 @@ impl Panel {
     }
     pub fn labels(&self) -> &'static [&'static str] {
         match self.page {
-            Page::Welcome => &[
-                "Grid on startup",
-                "Reduce motion",
-                "Scan my libraries",
-                "Start with manual setup",
-            ],
             Page::Notes => &[
                 "Back",
                 "Multi-drive scanning",
@@ -401,6 +465,7 @@ impl Panel {
                 "GitHub project",
                 "Check for updates",
                 "Release notes",
+                "Show setup guide",
             ],
         }
     }
@@ -424,6 +489,30 @@ impl Panel {
 mod tests {
     use super::*;
     #[test]
+    fn interrupted_setup_resumes_after_import_but_never_over_existing_preferences() {
+        assert!(pending_setup(1, true, true));
+        assert!(pending_setup(2, false, true));
+        assert!(!pending_setup(1, false, true));
+        assert!(!pending_setup(2, true, false));
+        assert!(!pending_setup(0, true, true));
+    }
+    #[test]
+    fn update_reminder_persists_without_touching_library_or_other_settings() {
+        let file = fixture(br#"{"gridOnStart":true,"legacy":{"enabled":true}}"#);
+        let games = br#"[{"id":"x","playMs":4278,"hidden":true}]"#;
+        fs::write(&file, games).unwrap();
+        save(&file, Change::RemindUpdate("1.2.3".into(), 987654)).unwrap();
+        let p = Profile::open(file.clone());
+        assert_eq!(p.update_reminder, Some(("1.2.3".into(), 987654)));
+        assert!(p.grid);
+        let settings: Value =
+            serde_json::from_slice(&fs::read(file.with_file_name("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(settings["legacy"]["enabled"], true);
+        assert_eq!(fs::read(file).unwrap(), games);
+    }
+
+    #[test]
     fn setup_is_only_for_new_profiles_and_survives_restart() {
         let file = fixture(b"{}");
         assert!(!Profile::open(file.clone()).welcome);
@@ -431,16 +520,47 @@ mod tests {
         assert!(Profile::open(file.clone()).welcome);
         save(
             &file,
-            Change::Setup {
-                scan: false,
+            Change::Setup(crate::welcome::Draft {
+                first: true,
                 grid: true,
                 motion: false,
-            },
+                ..Default::default()
+            }),
         )
         .unwrap();
         let p = Profile::open(file);
         assert!(!p.welcome && !p.auto && !p.live && p.grid && !p.motion);
     }
+    #[test]
+    fn legacy_welcome_and_replay_preserve_user_data() {
+        let file=fixture(br#"{"welcome":true,"unknown":19,"roots":["D:/Old"],"auto":false,"autoArtwork":true,"guideTips":31}"#);
+        fs::write(&file, br#"[{"hidden":true,"playMs":421,"hero":"custom"}]"#).unwrap();
+        let games = fs::read(&file).unwrap();
+        let path = file.with_file_name("settings.json");
+        let prefs = fs::read(&path).unwrap();
+        let profile = Profile::open(file.clone());
+        assert!(!profile.welcome);
+        save(&file, Change::SkipSetup).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), prefs);
+        save(
+            &file,
+            Change::Setup(crate::welcome::Draft {
+                grid: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        save(&file, Change::DismissTips(1)).unwrap();
+        let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["roots"][0], "D:/Old");
+        assert_eq!(value["guideTips"], 30);
+        assert_eq!(value["unknown"], 19);
+        assert_eq!(value["auto"], false);
+        assert_eq!(fs::read(&file).unwrap(), games);
+        save(&file, Change::DismissTips(63)).unwrap();
+        assert_eq!(Profile::open(file).tips, 0);
+    }
+
     fn fixture(bytes: &[u8]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("luma-s9-{}", new_id().unwrap()));
         fs::create_dir(&dir).unwrap();

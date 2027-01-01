@@ -20,6 +20,7 @@ mod settings;
 mod tray;
 mod updater;
 mod view;
+mod welcome;
 mod window;
 
 fn main() {

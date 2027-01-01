@@ -1,5 +1,6 @@
 use crate::files::key;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashSet,
     fs,
@@ -214,22 +215,37 @@ fn entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
 }
 
 pub fn scan(locations: &Locations) -> Vec<Value> {
-    scan_cached(locations, &crate::Cache::default())
+    scan_cached(locations, &crate::Cache::default(), &AtomicBool::new(false))
 }
-pub(crate) fn scan_cached(locations: &Locations, cache: &crate::Cache) -> Vec<Value> {
+pub(crate) fn scan_cached(
+    locations: &Locations,
+    cache: &crate::Cache,
+    stop: &AtomicBool,
+) -> Vec<Value> {
     let mut found = Vec::new();
-    for dir in steam_dirs(&locations.steam) {
-        found
-            .extend(entries(&dir).filter_map(|f| steam_game(cache, &dir, f.file_name().to_str()?)));
+    if !stop.load(Ordering::Relaxed) && !locations.steam.as_os_str().is_empty() {
+        for dir in steam_dirs(&locations.steam) {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            found.extend(
+                entries(&dir)
+                    .take_while(|_| !stop.load(Ordering::Relaxed))
+                    .filter_map(|f| steam_game(cache, &dir, f.file_name().to_str()?)),
+            );
+        }
     }
-    found.extend(
-        entries(&locations.epic)
-            .filter(|f| {
-                f.path()
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("item"))
-            })
-            .filter_map(|f| epic_game(cache, &f.path())),
-    );
+    if !stop.load(Ordering::Relaxed) && !locations.epic.as_os_str().is_empty() {
+        found.extend(
+            entries(&locations.epic)
+                .take_while(|_| !stop.load(Ordering::Relaxed))
+                .filter(|f| {
+                    f.path()
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("item"))
+                })
+                .filter_map(|f| epic_game(cache, &f.path())),
+        );
+    }
     found
 }

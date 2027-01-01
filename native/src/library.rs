@@ -85,7 +85,7 @@ pub struct Game {
     pub portable: bool,
     pub nearby: Option<PathBuf>,
     pub trial: Option<Trial>,
-    pub installed: bool,
+    pub installed: Option<bool>,
     pub hidden: bool,
     pub removed: bool,
     pub id: String,
@@ -230,7 +230,11 @@ impl Game {
             .ok()
             .map(Self::new)
     }
-    fn new(mut record: SavedGame) -> Self {
+    fn new(record: SavedGame) -> Self {
+        let installed = Path::new(&record.file).try_exists().ok();
+        Self::from_saved(record, installed)
+    }
+    fn from_saved(mut record: SavedGame, installed: Option<bool>) -> Self {
         let file = Path::new(&record.file);
         if record
             .title
@@ -254,7 +258,7 @@ impl Game {
             nearby: None,
             portable: record.luma_portable,
             trial: None,
-            installed: file.exists(),
+            installed,
             hidden: record.hidden,
             removed: record.luma_removed,
             id: record.id,
@@ -313,6 +317,9 @@ pub fn load(path: &Path) -> io::Result<Vec<Game>> {
     read_library(path).map(|(games, _)| games)
 }
 pub fn read_library(path: &Path) -> io::Result<(Vec<Game>, Option<String>)> {
+    load_records(path, false)
+}
+pub fn load_records(path: &Path, defer: bool) -> io::Result<(Vec<Game>, Option<String>)> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((vec![], None)),
@@ -325,7 +332,13 @@ pub fn read_library(path: &Path) -> io::Result<(Vec<Game>, Option<String>)> {
         .into_iter()
         .filter_map(|item| serde_json::from_value::<SavedGame>(item).ok())
         .filter(|g| !g.file.is_empty() && !g.id.is_empty() && ids.insert(g.id.clone()))
-        .map(Game::new)
+        .map(|r| {
+            if defer {
+                Game::from_saved(r, None)
+            } else {
+                Game::new(r)
+            }
+        })
         .collect();
     games.sort_by_key(|game| std::cmp::Reverse(game.recent));
     let skipped = total - games.len();
@@ -474,4 +487,17 @@ mod tests {
         );
         assert!(image_path("https://example.org/image.png").is_none());
     }
+}
+
+#[test]
+fn deferred_library_does_not_classify_unchecked_paths_as_missing() {
+    let path = std::env::temp_dir().join(crate::profile::new_id().unwrap());
+    fs::write(
+        &path,
+        br#"[{"id":"one","file":"missing-game.exe","title":"One"}]"#,
+    )
+    .unwrap();
+    assert_eq!(load_records(&path, true).unwrap().0[0].installed, None);
+    assert_eq!(read_library(&path).unwrap().0[0].installed, Some(false));
+    fs::remove_file(path).unwrap();
 }

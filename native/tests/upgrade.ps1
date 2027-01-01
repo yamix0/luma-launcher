@@ -6,6 +6,7 @@ param(
   [Parameter(Mandatory)][string]$Binary,
   [switch]$CheckRestart,
   [string]$TestClient,
+  [switch]$Island,
   [switch]$CheckRemoval
 )
 
@@ -55,6 +56,9 @@ function Verify([string]$stage) {
 }
 
 function ConfirmNative {
+  if ((Get-ItemPropertyValue $installKey InitialSetup -ErrorAction SilentlyContinue) -eq 1) {
+    throw 'Upgrade incorrectly scheduled first-run setup'
+  }
   $entry = Get-ItemProperty $key
   if ($entry.DisplayVersion -ne (Get-Item $Binary).VersionInfo.ProductVersion -or
       (Get-ItemProperty $installKey).InstallLocation -ne $target -or
@@ -162,7 +166,7 @@ if ($TestClient) {
   }
   # The standard client only supports stable releases. Keep its NSIS registration.
   Copy-Item -LiteralPath $TestClient -Destination $exe -Force
-  & "$PSScriptRoot/in-app-update.ps1" -Exe $exe -Setup $setup -ExpectedHash (Get-FileHash $Native).Hash
+  & "$PSScriptRoot/in-app-update.ps1" -Exe $exe -Setup $setup -ExpectedHash (Get-FileHash $Native).Hash -Island:$Island
 } else {
   Run-Installer $setup $flags
 }

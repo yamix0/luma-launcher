@@ -1,4 +1,5 @@
-param([switch]$Welcome, [switch]$SessionStop, [switch]$SettingsIsland, [switch]$LaunchChoice, [switch]$ClosePrompt, [switch]$ArtworkMenu, [switch]$Variants, [switch]$Portable, [switch]$Deep, [switch]$Scan, [string]$Binary = "$PSScriptRoot\..\target\release\luma-native.exe")
+param([switch]$Welcome, [switch]$WelcomeSkip, [switch]$SessionStop, [switch]$SettingsIsland, [switch]$LaunchChoice, [switch]$ClosePrompt, [switch]$ArtworkMenu, [switch]$Variants, [switch]$Portable, [switch]$Deep, [switch]$Scan, [string]$Binary = "$PSScriptRoot\..\target\release\luma-native.exe")
+if ($WelcomeSkip) { $Welcome = $true }
 $ErrorActionPreference = 'Stop'
 if ($Variants) { $Portable = $true }
 if ($Portable) { $Deep = $true }
@@ -177,7 +178,9 @@ function Set-LumaText([string]$Text) {
     [void][LumaManagement]::PostMessage($hwnd, 0x100, 13, 0)
     Start-Sleep -Milliseconds 450
 }
-$proc = Start-Process $Binary -ArgumentList ('--library "' + $library + '"') -PassThru -WindowStyle Hidden
+$options = '--library "' + $library + '"'
+if ($Welcome) { $options += ' --setup-test' }
+$proc = Start-Process $Binary -ArgumentList $options -PassThru -WindowStyle Hidden
 try {
     for ($i = 0; $i -lt 100; $i++) {
         $hwnd = [LumaManagement]::Window($proc.Id)
@@ -195,11 +198,73 @@ try {
     $pad = $width * 0.05
     if ($Welcome) {
         if ((Test-Path $library) -or (Test-Path $settings)) { throw 'First run wrote before setup' }
-        $y = [Math]::Min(44,[Math]::Max(18,$height*0.046))
-        foreach ($row in 0,1,3) { Send-LumaClick ($width-$pad-80) ($y+76+40*$row) }
-        $value = Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json
+        function Send-GuideKeys([int[]]$keys) {
+            foreach ($key in $keys) {
+                if (![LumaManagement]::PostMessage($hwnd,0x100,$key,0)) { throw 'Key failed' }
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        function Read-GuideSettings {
+            # The writer commits on a background thread, including on slower CI machines.
+            for ($i = 0; $i -lt 50; $i++) {
+                if (Test-Path -LiteralPath $settings) {
+                    return (Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json)
+                }
+                Start-Sleep -Milliseconds 100
+            }
+            throw "Setup did not save preferences in $dir"
+        }
+        if ($WelcomeSkip) {
+            Send-GuideKeys @(27)
+            $value = Read-GuideSettings
+            if ($value.welcome -ne $false -or $value.auto -ne $false -or $value.liveDiscovery -ne $false -or (Test-Path $library)) {
+                throw 'Skip changed the library or enabled discovery'
+            }
+            $before = (Get-FileHash $settings).Hash
+            $proc.Kill()
+            $proc.WaitForExit()
+            # Simulate even a stale installer marker. Existing settings must win.
+            $proc = Start-Process $Binary -ArgumentList $options -PassThru -WindowStyle Hidden
+            for ($i = 0; $i -lt 100; $i++) {
+                $hwnd = [LumaManagement]::Window($proc.Id)
+                if ($hwnd -ne [IntPtr]::Zero) { break }
+                Start-Sleep -Milliseconds 100
+            }
+            if ($hwnd -eq [IntPtr]::Zero) { throw 'No restarted window' }
+            Start-Sleep -Milliseconds 650
+            if ((Get-FileHash $settings).Hash -ne $before) { throw 'Restart rewrote settings' }
+            Send-GuideKeys @(122)
+            if (!(Get-Content $settings -Raw | ConvertFrom-Json).fullscreen) { throw 'Setup still intercepts F11' }
+            Write-Output 'PASS skip, restart, unchanged profile and direct library access'
+            return
+        }
+        Send-GuideKeys @(13)
+        # Select Grid and disable motion, then continue.
+        Send-GuideKeys @(9,9,32,9,32,38,38,38,13)
+        # Not now, disable online artwork, then finish.
+        Send-GuideKeys @(38,38,38,13)
+        Send-GuideKeys @(9,32,38,13)
+        Send-GuideKeys @(13)
+        $value = Read-GuideSettings
         if (!$value.gridOnStart -or $value.motion -or $value.welcome -or $value.auto -or $value.liveDiscovery -or (Test-Path $library)) { throw "Unexpected first-run settings in $dir" }
-        Write-Output 'PASS first launch, grid, reduced motion and manual setup without imports'
+        if ($value.autoArtwork -or $value.guideTips -ne 63) { throw 'Artwork or tip setting was lost' }
+        function Test-GuideTip([int]$offset, [int]$button, [int]$expected) {
+            $y = [Math]::Min(44,[Math]::Max(18,$height*0.046))+21
+            $coords = ([int]($y*$scale) -shl 16) -bor [int](($width-$pad-$offset)*$scale)
+            [void][LumaManagement]::PostMessage($hwnd,0x200,0,$coords)
+            Start-Sleep -Milliseconds 350
+            Send-LumaClick ($width/2+$button) ($height-42)
+            if ((Get-Content $settings -Raw | ConvertFrom-Json).guideTips -ne $expected) {
+                throw "Guide tip acknowledgement failed, expected $expected"
+            }
+        }
+        Test-GuideTip 21 110 59
+        Test-GuideTip 100 210 0
+        $before = (Get-FileHash $settings).Hash
+        Send-GuideKeys @(121,38,38,13,38,13)
+        Send-GuideKeys @(13,9,32,27)
+        if ((Get-FileHash $settings).Hash -ne $before) { throw 'Skipping replay changed settings' }
+        Write-Output 'PASS first launch, grid, reduced motion, offline artwork, manual setup and replay'
         return
     }
     if ($SessionStop) {

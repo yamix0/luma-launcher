@@ -41,9 +41,10 @@ pub struct Library {
 }
 
 impl Library {
-    pub fn availability(&self) -> HashMap<String, (PathBuf, bool)> {
+    pub fn availability(&self, stop: &AtomicBool) -> HashMap<String, (PathBuf, bool)> {
         self.records
             .iter()
+            .take_while(|_| !stop.load(Ordering::Relaxed))
             .filter_map(|record| {
                 let file = PathBuf::from(record["file"].as_str()?);
                 let installed = file.exists();
@@ -52,9 +53,15 @@ impl Library {
             .collect()
     }
     pub fn read(path: &Path) -> io::Result<Self> {
+        Self::read_until(path, &AtomicBool::new(false))
+    }
+    pub fn read_until(path: &Path, stop: &AtomicBool) -> io::Result<Self> {
         let records: Vec<Value> = serde_json::from_slice(&fs::read(path)?)?;
         let mut lib = Self::default();
         for (i, record) in records.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let Some(file) = record["file"].as_str().filter(|s| !s.is_empty()) else {
                 lib.skipped += 1;
                 continue;
@@ -71,7 +78,7 @@ impl Library {
                 }
             }
         }
-        for (i, target) in sources::saved_shortcuts(&records) {
+        for (i, target) in sources::saved_shortcuts(&records, stop) {
             lib.paths.entry(key(&target)).or_default().push(i);
         }
         lib.records = records;
@@ -321,17 +328,69 @@ pub fn discover_filtered(
     cache: &Cache,
     excluded: &[PathBuf],
 ) -> Value {
-    let hints = if system {
-        sources::system(cache)
-    } else {
-        Hints::default()
+    if !system {
+        return combine_cached(
+            locations,
+            library,
+            Hints::default(),
+            cache,
+            &files::Exclusions::new(excluded),
+            &AtomicBool::new(false),
+        );
+    }
+    discover_selected(
+        locations,
+        library,
+        cache,
+        excluded,
+        Sources::ALL,
+        &AtomicBool::new(false),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub struct Sources {
+    pub steam: bool,
+    pub epic: bool,
+    pub installed: bool,
+    pub shortcuts: bool,
+}
+impl Sources {
+    pub const ALL: Self = Self {
+        steam: true,
+        epic: true,
+        installed: true,
+        shortcuts: true,
     };
+}
+
+pub fn discover_selected(
+    locations: &Locations,
+    library: &Library,
+    cache: &Cache,
+    excluded: &[PathBuf],
+    sources: Sources,
+    stop: &AtomicBool,
+) -> Value {
+    let mut filtered = locations.clone();
+    if !sources.installed {
+        filtered.roots.clear();
+    }
+    if !sources.steam {
+        filtered.steam.clear();
+    }
+    if !sources.epic {
+        filtered.epic.clear();
+    }
+    let locations = &filtered;
+    let hints = sources::system(cache, sources.installed, sources.shortcuts, stop);
     combine_cached(
         locations,
         library,
         hints,
         cache,
         &files::Exclusions::new(excluded),
+        stop,
     )
 }
 
@@ -343,6 +402,7 @@ fn combine(locations: &Locations, library: &Library, hints: Hints) -> Value {
         hints,
         &Cache::default(),
         &Default::default(),
+        &AtomicBool::new(false),
     )
 }
 fn combine_cached(
@@ -351,6 +411,7 @@ fn combine_cached(
     hints: Hints,
     cache: &Cache,
     excluded: &files::Exclusions,
+    stop: &AtomicBool,
 ) -> Value {
     let mut roots = locations.roots.clone();
     roots.extend(hints.roots);
@@ -361,17 +422,16 @@ fn combine_cached(
         .filter(|path| seen.insert(key(path)))
         .collect();
     let mut report = resolve(
-        detect::walk(
-            roots,
-            50_000,
-            cache,
-            None,
-            excluded,
-            &AtomicBool::new(false),
-            |_| {},
-        ),
+        detect::walk(roots, 50_000, cache, None, excluded, stop, |_| {}),
         library,
     );
+    if stop.load(Ordering::Relaxed) {
+        return report;
+    }
+    let official_records = stores::scan_cached(locations, cache, stop);
+    if stop.load(Ordering::Relaxed) {
+        return report;
+    }
     let results = report["installations"].as_array_mut().unwrap();
     let mut paths = HashMap::new();
     let mut stores_by_id = HashMap::new();
@@ -396,7 +456,10 @@ fn combine_cached(
     let mut official = Vec::new();
     let mut known = HashSet::new();
     let mut store_roots = HashMap::new();
-    for mut record in stores::scan_cached(locations, cache) {
+    for mut record in official_records {
+        if stop.load(Ordering::Relaxed) {
+            return report;
+        }
         let steam = record["steam"].is_string();
         let (provider, source) = if steam {
             ("steam", "Steam")

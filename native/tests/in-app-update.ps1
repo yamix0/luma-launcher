@@ -1,5 +1,6 @@
 # Drive an installed test-feed client on a disposable Windows runner.
 param(
+  [switch]$Island,
   [Parameter(Mandatory)][string]$Exe,
   [Parameter(Mandatory)][string]$Setup,
   [Parameter(Mandatory)][string]$ExpectedHash
@@ -14,6 +15,10 @@ using System.Text;
 using System.Runtime.InteropServices;
 
 public static class UpdateClient {
+  public static void Key(int pid, IntPtr window, int key) {
+    if (Window(pid,"LumaNativeLibrary") != window || !PostMessage(window,0x100,key,0))
+      throw new Exception("Missing test window");
+  }
   [DllImport("user32.dll", CharSet=CharSet.Unicode)]
   static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint id);
@@ -78,8 +83,26 @@ do {
 } until ($window -ne [IntPtr]::Zero)
 Write-Output "Started test-channel $version PID $($client.Id) with empty cache"
 # Allow the startup check to complete. Never repeat a click during a transfer.
-Start-Sleep -Seconds 7
-[UpdateClient]::ClickUpdate($client.Id, $window)
+if ($Island) {
+  function Wait-UpdateSignal([string]$name) {
+    $file = Join-Path $env:LUMA_FIXTURE $name
+    $until = (Get-Date).AddSeconds(30)
+    do {
+      Start-Sleep -Milliseconds 120
+      if ($client.HasExited -or (Get-Date) -gt $until) { throw "Missing Island state $name" }
+    } until ((Test-Path $file) -and (Get-Item $file).Length)
+    return [IO.File]::ReadAllText($file)
+  }
+  $targetVersion = Wait-UpdateSignal offer
+  [UpdateClient]::Key($client.Id,$window,39)
+  [UpdateClient]::Key($client.Id,$window,13)
+  if ((Wait-UpdateSignal notes) -ne "https://github.com/yamix0/luma-launcher/releases/tag/v$targetVersion") {throw 'Incorrect release notes'}
+  [UpdateClient]::Key($client.Id,$window,39)
+  [UpdateClient]::Key($client.Id,$window,13)
+} else {
+  Start-Sleep -Seconds 7
+  [UpdateClient]::ClickUpdate($client.Id, $window)
+}
 $timer.Restart()
 while (!(Test-Path $Setup)) {
   if ($client.HasExited -or $timer.Elapsed.TotalSeconds -gt 60) {
@@ -93,6 +116,11 @@ if ((Test-Path "$Setup.part") -or (Get-FileHash $Setup).Hash -ne $ExpectedHash) 
 $pass = "PASS $version staged $((Get-Item $Setup).Length) bytes with SHA-256 $ExpectedHash"
 Write-Output $pass
 if ($env:GITHUB_STEP_SUMMARY) { "- $pass" | Add-Content $env:GITHUB_STEP_SUMMARY }
+if ($Island) {
+  if ((Wait-UpdateSignal ready) -ne $targetVersion) {throw 'Version changed during transfer'}
+  [UpdateClient]::Key($client.Id,$window,37)
+  [UpdateClient]::Key($client.Id,$window,13)
+} else {
 Start-Sleep -Milliseconds 750
 [UpdateClient]::ClickUpdate($client.Id, $window)
 $timer.Restart()
@@ -104,6 +132,7 @@ if ($version -eq '1.0.0-rc.1') {
     if ($client.HasExited -or $timer.Elapsed.TotalSeconds -gt 12) { throw 'Missing install confirmation' }
     Start-Sleep -Milliseconds 200
   }
+}
 }
 if (!$client.WaitForExit(30000) -or $client.ExitCode -ne 0) { throw "$version did not exit cleanly" }
 Write-Output 'PASS confirmed install and old client exited cleanly'

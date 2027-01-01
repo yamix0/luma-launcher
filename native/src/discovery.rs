@@ -137,6 +137,7 @@ struct DeepJob {
 }
 pub struct Scanner {
     deep: Option<Arc<DeepJob>>,
+    stop: Arc<AtomicBool>,
     pub saving: bool,
     pub reviewing: bool,
     rx: mpsc::Receiver<io::Result<Outcome>>,
@@ -180,6 +181,7 @@ impl Scanner {
         };
         Self {
             deep: None,
+            stop: Default::default(),
             rx,
             _watch: watch,
             cache_enabled,
@@ -193,12 +195,15 @@ impl Scanner {
         }
     }
     pub fn start(&mut self, profile: Profile, reviewing: bool) {
-        self.preview(profile, reviewing, None)
+        self.preview(profile, reviewing, None, luma_native::Sources::ALL)
     }
     pub fn deep_scan(&mut self, profile: Profile, path: Vec<PathBuf>) {
-        self.preview(profile, false, Some(path))
+        self.preview(profile, false, Some(path), luma_native::Sources::ALL)
     }
-    pub fn cancel_deep(&self) {
+    pub fn cancel_preview(&self) {
+        if !self.saving && self.busy {
+            self.stop.store(true, Ordering::Relaxed);
+        }
         if let Some(job) = &self.deep {
             job.stop.store(true, Ordering::Relaxed);
         }
@@ -210,18 +215,29 @@ impl Scanner {
         let job = self.deep.as_ref()?;
         Some(job.progress.lock().ok()?.clone())
     }
-    fn preview(&mut self, profile: Profile, reviewing: bool, path: Option<Vec<PathBuf>>) {
+    pub fn setup_scan(&mut self, profile: Profile, sources: luma_native::Sources) {
+        self.preview(profile, false, None, sources)
+    }
+    fn preview(
+        &mut self,
+        profile: Profile,
+        reviewing: bool,
+        path: Option<Vec<PathBuf>>,
+        sources: luma_native::Sources,
+    ) {
         if self.busy {
             return;
         }
         self.deep = path.as_ref().map(|_| Arc::new(DeepJob::default()));
+        self.stop = Arc::default();
+        let stop = self.stop.clone();
         let deep = self.deep.clone();
         let wake = self.wake.clone();
         self.reviewing = reviewing;
         let locations = self.locations.clone();
         let cache_enabled = self.cache_enabled;
         self.run(false, move || {
-            let library = match luma_native::Library::read(&profile.path) {
+            let library = match luma_native::Library::read_until(&profile.path, &stop) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => luma_native::Library::default(),
                 other => other?,
             };
@@ -243,14 +259,18 @@ impl Scanner {
                     },
                 )?
             } else {
-                luma_native::discover_filtered(
+                luma_native::discover_selected(
                     &locations,
                     &library,
-                    true,
                     &cache,
                     &profile.excluded,
+                    sources,
+                    &stop,
                 )
             };
+            if stop.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let cache_status = cache.finish();
             let warning = if report["truncated"] == true {
                 "Scan limit reached. Choose a smaller folder for complete results.".into()
@@ -268,7 +288,7 @@ impl Scanner {
                 .filter(|g| profile.skipped(&g["record"]) == reviewing)
                 .map(crate::review::Row::new)
                 .collect();
-            Ok(Outcome::Preview(rows, warning, library.availability()))
+            Ok(Outcome::Preview(rows, warning, library.availability(&stop)))
         })
     }
     pub fn commit(&mut self, profile: Profile, selection: Vec<Value>, reviewing: bool) {
@@ -298,10 +318,12 @@ impl Scanner {
         let result = self.rx.try_recv().ok()?;
         self.busy = false;
         self.saving = false;
+        let cancelled = self.stop.swap(false, Ordering::Relaxed);
         if self
             .deep
             .take()
             .is_some_and(|job| job.stop.load(Ordering::Relaxed))
+            || cancelled
         {
             return Some(Err(io::ErrorKind::Interrupted.into()));
         }

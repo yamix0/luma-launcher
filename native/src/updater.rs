@@ -266,6 +266,56 @@ impl Updater {
         }
     }
 
+    pub fn offer(&self) -> Option<(&str, u64)> {
+        match &self.state {
+            State::Available(r) | State::Ready(r) => Some((&r.version, r.size)),
+            _ => None,
+        }
+    }
+
+    pub fn release_notes(&self) -> Option<String> {
+        self.offer()
+            .map(|(version, _)| format!("https://github.com/{REPO}/releases/tag/v{version}"))
+    }
+
+    pub fn refresh(&mut self) {
+        if self.offer().is_some() {
+            self.start_check();
+        } else {
+            self.check();
+        }
+    }
+
+    fn checked(
+        result: Result<Option<Release>, ()>,
+        previous: Option<Release>,
+        path: &Path,
+    ) -> State {
+        match result {
+            Ok(None) => State::Current,
+            Ok(Some(r)) if r.verify(path).is_some() => State::Ready(r),
+            Ok(Some(r)) => State::Available(r),
+            Err(()) => match previous {
+                Some(r) if r.verify(path).is_some() => State::Ready(r),
+                _ => State::Failed,
+            },
+        }
+    }
+
+    fn start_check(&mut self) {
+        let previous = match std::mem::replace(&mut self.state, State::Checking) {
+            State::Ready(r) => Some(r),
+            _ => None,
+        };
+        let (path, send, wake, handle) =
+            (self.path.clone(), self.send.clone(), self.wake, self.handle);
+        thread::spawn(move || {
+            if send.send(Self::checked(check(), previous, &path)).is_ok() {
+                wake(handle);
+            }
+        });
+    }
+
     pub fn ready_to_install(&self) -> bool {
         matches!(self.state, State::Ready(_))
     }
@@ -296,17 +346,7 @@ impl Updater {
             }
         };
         match &self.state {
-            State::Idle | State::Current | State::Failed => {
-                self.state = State::Checking;
-                thread::spawn(move || {
-                    notify(match check() {
-                        Ok(None) => State::Current,
-                        Ok(Some(r)) if r.verify(&path).is_some() => State::Ready(r),
-                        Ok(Some(r)) => State::Available(r),
-                        Err(()) => State::Failed,
-                    });
-                });
-            }
+            State::Idle | State::Current | State::Failed => self.start_check(),
             State::Available(release) => {
                 let release = release.clone();
                 let cancel = Arc::new(AtomicBool::new(false));

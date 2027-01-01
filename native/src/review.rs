@@ -93,6 +93,7 @@ enum State {
 pub struct Review {
     state: State,
     rows: Vec<Row>,
+    cursor: Option<usize>,
     start: usize,
     pub notice: String,
     pub deep: Option<luma_native::Progress>,
@@ -173,6 +174,7 @@ impl Review {
         self.state = State::Scanning;
         self.rows.clear();
         self.start = 0;
+        self.cursor = None;
         self.skipped = skipped;
         self.notice.clear();
         self.pointer = None;
@@ -204,6 +206,37 @@ impl Review {
     }
     fn selected(&self) -> usize {
         self.rows.iter().filter(|r| r.selected).count()
+    }
+    pub fn focus_row(&mut self, w: f32, h: f32, down: bool) {
+        if self.rows.is_empty() || self.state != State::Ready {
+            return;
+        }
+        let count = Layout::new(w, h, self.rows.len()).count;
+        let i = self.cursor.map_or(self.start, |i| {
+            if down {
+                (i + 1).min(self.rows.len() - 1)
+            } else {
+                i.saturating_sub(1)
+            }
+        });
+        self.start = self.start.min(i).max((i + 1).saturating_sub(count));
+        self.cursor = Some(i);
+        self.pointer = None;
+    }
+    pub fn keyboard_target(&self, w: f32, h: f32, confirm: bool, choose: bool) -> Option<Rect> {
+        if self.state != State::Ready {
+            return None;
+        }
+        let layout = Layout::new(w, h, self.rows.len());
+        if confirm {
+            return Some(layout.save);
+        }
+        let i = self.cursor?.checked_sub(self.start)?;
+        if i >= layout.count {
+            return None;
+        }
+        let row = layout.row(i);
+        Some(if choose { Layout::choose(row) } else { row })
     }
     pub fn click(&mut self, w: f32, h: f32, x: f32, y: f32) -> Action {
         if self.saving() || !self.active() || self.moving() {
@@ -314,7 +347,7 @@ impl Review {
                 "No matching games found".into()
             } else {
                 format!(
-                    "{} found   ·   {} selected   ·   Existing games stay unchanged",
+                    "{} found   ·   {} selected   ·   Space to select, F2 for EXE, Ctrl+Enter to add",
                     self.rows.len(),
                     n
                 )
@@ -403,6 +436,7 @@ impl Review {
                         0.035
                     }),
                 );
+                if self.cursor==Some(self.start+i){p.stroke(r,16.,1.4,accent);}
                 let check = rect(r.x + 14., r.cy() - 10., 20., 20.);
                 if row.selected {
                     p.fill(check, 6., accent);

@@ -264,7 +264,7 @@ fn deep_scan_cancel_and_preview_leave_profile_untouched_until_commit() {
         }
     };
     scanner.deep_scan(profile.clone(), vec![root.clone()]);
-    scanner.cancel_deep();
+    scanner.cancel_preview();
     assert!(matches!(wait(&mut scanner),Err(e) if e.kind()==io::ErrorKind::Interrupted));
     assert_eq!(fs::read(&library).unwrap(), b"[]");
     scanner.deep_scan(profile.clone(), vec![root]);

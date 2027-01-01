@@ -116,6 +116,8 @@ impl Management {
 pub struct Profile {
     pub grid: bool,
     pub welcome: bool,
+    pub tips: u8,
+    pub update_reminder: Option<(String, u64)>,
     pub path: PathBuf,
     pub motion: bool,
     pub fullscreen: bool,
@@ -290,7 +292,8 @@ mod maintenance;
 use maintenance::art_source;
 impl Profile {
     pub fn open(path: PathBuf) -> Self {
-        let first = !path.exists() && !path.with_file_name("settings.json").exists();
+        let first = matches!(path.try_exists(), Ok(false))
+            && matches!(path.with_file_name("settings.json").try_exists(), Ok(false));
         let settings = fs::read(path.with_file_name("settings.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -307,7 +310,12 @@ impl Profile {
         };
         Self {
             path,
-            welcome: first || settings["welcome"] == true,
+            welcome: first,
+            update_reminder: settings["updateReminder"]["version"]
+                .as_str()
+                .zip(settings["updateReminder"]["until"].as_u64())
+                .map(|(v, t)| (v.to_owned(), t)),
+            tips: settings["guideTips"].as_u64().unwrap_or_default().min(63) as u8,
             grid: settings["gridOnStart"] == true,
             motion: settings["motion"].as_bool().unwrap_or(true),
             fullscreen: settings["fullscreen"].as_bool().unwrap_or(false),

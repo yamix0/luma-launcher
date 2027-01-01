@@ -138,6 +138,7 @@ pub struct View {
     pub menu: Option<Menu>,
     pub island: Island,
     pub settings: crate::settings::Panel,
+    pub guide: crate::welcome::Guide,
     pub adding: Island,
     pub searching: Island,
     more: Island,
@@ -243,6 +244,7 @@ impl View {
             menu: None,
             island: Island::default(),
             settings: Default::default(),
+            guide: Default::default(),
             adding: Island::default(),
             searching: Island::default(),
             more: Default::default(),
@@ -768,7 +770,7 @@ impl View {
                 if self
                     .shown
                     .get(self.selected)
-                    .is_some_and(|&i| !self.games[i].installed) =>
+                    .is_some_and(|&i| self.games[i].installed == Some(false)) =>
             {
                 &[
                     "‹  Back",
@@ -988,7 +990,8 @@ impl View {
     }
 
     pub fn moving(&self) -> bool {
-        self.settings.slide.is_some()
+        self.guide.moving()
+            || self.settings.slide.is_some()
             || self.settings.switch.is_some()
             || self.close_prompt.moving()
             || self.gallery.moving()
@@ -1009,6 +1012,7 @@ impl View {
             || self.heart.active()
     }
     pub fn sync_islands(&mut self, motion: bool, now: std::time::Instant) {
+        self.guide.tick(now, motion);
         self.settings.tick(now, motion);
         self.close_prompt.tick(motion, now);
         self.gallery.tick(motion, now);
@@ -1244,7 +1248,7 @@ impl View {
         let right = bounds.right() - 20.;
         for (i, name) in s.labels().iter().enumerate() {
             let row = rect(x, bounds.y + 6. + i as f32 * h, bounds.w - 12., h);
-            let back = !matches!(page, Home | Welcome) && i == 0;
+            let back = page != Home && i == 0;
             let disabled = matches!((page, i), (About, 1) | (Notes, 1..=3))
                 || (page == About && i == 3 && !s.installed)
                 || (page == General && i == 3 && s.startup.is_none())
@@ -1267,9 +1271,7 @@ impl View {
                 left += 29.;
             }
             let toggle = s.toggle(i).map(|(_, v)| v).or_else(|| {
-                if page == Welcome && i < 2 {
-                    Some(if i == 0 { s.grid } else { s.reduced })
-                } else if page == General && i == 3 {
+                if page == General && i == 3 {
                     s.startup
                 } else {
                     None
@@ -1303,7 +1305,7 @@ impl View {
             } else {
                 *name
             };
-            let color = if page == Welcome && i == 2 || page == Install && i == 1 {
+            let color = if page == Install && i == 1 {
                 LIME
             } else if back {
                 MUTED
@@ -1361,7 +1363,6 @@ impl View {
             }
         }
         let hint = match page {
-            Welcome => "Review games before adding.".into(),
             Install => "Your library will be kept.".into(),
             Notes => format!("Luma {} · Windows x64", env!("CARGO_PKG_VERSION")),
             ClearCache => "Custom artwork will be kept.".into(),
@@ -1769,7 +1770,10 @@ impl View {
                         );
                     }
                 }
-                self.paint_card(p, art, i, r, self.all, 1.);
+                let enter = self
+                    .guide
+                    .card_progress(i.saturating_sub(self.range().start));
+                self.paint_card(p, art, i, r.offset(0., (1. - enter) * 20.), self.all, enter);
                 if lift > 0. {
                     p.stroke(r, 16., 1.4, TEXT.alpha(0.48 * lift));
                 }
@@ -2174,7 +2178,9 @@ impl View {
                 "Launching…"
             } else if active {
                 "Running"
-            } else if game.installed {
+            } else if game.installed.is_none() {
+                "Checking…"
+            } else if game.installed == Some(true) {
                 "Installed"
             } else {
                 "Missing"
@@ -2195,7 +2201,11 @@ impl View {
                     _ => status.to_owned(),
                 }
             };
-            let color = if game.installed { LIME } else { PINK };
+            let color = match game.installed {
+                Some(true) => LIME,
+                Some(false) => PINK,
+                None => rgb(0xc1c1d3),
+            };
             p.circle(x + 4., title.y - 14., 4., color);
             label(
                 p,
