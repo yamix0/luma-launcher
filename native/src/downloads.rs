@@ -440,6 +440,12 @@ impl Source {
             return Some(path);
         }
         let title = search_title(&self.title);
+        let file = self.cache_file(kind, cache)?;
+        self.fetch_cached(kind, cache, online, refresh, file, title)
+    }
+    pub fn cache_file(&self, kind: Kind, cache: &Path) -> Option<PathBuf> {
+        let steam_id = self.steam_id();
+        let title = search_title(&self.title);
         let publisher = publisher::Publisher::identify(self);
         let key = if let Some(provider) = publisher {
             format!("publisher-{}", provider.key())
@@ -469,20 +475,39 @@ impl Source {
             }
             format!("local-{:x}", Sha256::digest(name.as_bytes()))
         };
-        let file = cache.join(format!("{key}-{}.img", kind.name()));
+        Some(cache.join(format!("{key}-{}.img", kind.name())))
+    }
+    fn fetch_cached(
+        &self,
+        kind: Kind,
+        cache: &Path,
+        online: bool,
+        refresh: bool,
+        file: PathBuf,
+        title: String,
+    ) -> Option<PathBuf> {
+        let publisher = publisher::Publisher::identify(self);
+        let steam_id = self.steam_id();
         if !refresh && file.is_file() {
             return Some(file);
         }
         if !online {
             return None;
         }
+        let mut origin = "Publisher";
         let bytes = publisher
             .and_then(|provider| provider.fetch(kind))
-            .or_else(|| match steam_id {
-                Some(id) => steam_art(id, kind),
-                None => search(&title).and_then(|id| steam_art(&id, kind)),
+            .or_else(|| {
+                origin = "Steam";
+                match steam_id {
+                    Some(id) => steam_art(id, kind),
+                    None => search(&title).and_then(|id| steam_art(&id, kind)),
+                }
             })
-            .or_else(|| steamgrid::automatic(self, &title, kind, cache, refresh))?;
+            .or_else(|| {
+                origin = "SteamGridDB";
+                steamgrid::automatic(self, &title, kind, cache, refresh)
+            })?;
         if !matches!(
             image::guess_format(&bytes).ok()?,
             image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::WebP
@@ -501,7 +526,26 @@ impl Source {
             let _ = fs::remove_file(tmp);
             return None;
         }
+        let meta = file.with_extension("source");
+        let tmp = tmp.with_extension("source-part");
+        if let Ok(mut out) = fs::File::create_new(&tmp) {
+            let written = out.write_all(origin.as_bytes());
+            drop(out);
+            if written.is_ok() {
+                let _ = fs::rename(&tmp, meta);
+            }
+        }
         Some(file)
+    }
+}
+impl From<&crate::library::Game> for Source {
+    fn from(g: &crate::library::Game) -> Self {
+        Self {
+            file: g.file.clone(),
+            title: g.title.clone(),
+            steam: g.steam.clone(),
+            epic: g.epic.clone(),
+        }
     }
 }
 

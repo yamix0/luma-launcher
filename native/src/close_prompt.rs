@@ -10,6 +10,7 @@ pub enum Choice {
     Cancel,
     Exit,
     Tray,
+    Force,
 }
 const BUTTONS: [(Choice, &str); 3] = [
     (Choice::Cancel, "Cancel"),
@@ -37,6 +38,7 @@ impl Layout {
 
 #[derive(Default)]
 pub struct Prompt {
+    force: Option<String>,
     open: bool,
     island: Island,
     focus: usize,
@@ -45,10 +47,31 @@ pub struct Prompt {
 impl Prompt {
     pub fn show(&mut self) {
         if !self.open {
+            self.force = None;
             self.focus = 2;
             self.hover = None;
             self.open = true;
         }
+    }
+    pub fn show_force(&mut self, title: &str, pid: u32) {
+        self.force = Some(format!("{title}   ·   PID {pid}"));
+        self.hover = None;
+        self.focus = 0;
+        self.open = true;
+    }
+    fn buttons(&self) -> &'static [(Choice, &'static str)] {
+        if self.force.is_some() {
+            &[(Choice::Cancel, "Cancel"), (Choice::Force, "Force quit")]
+        } else {
+            &BUTTONS
+        }
+    }
+    fn layout(&self, w: f32, h: f32) -> Layout {
+        let mut l = Layout::new(w, h);
+        if self.force.is_some() {
+            l.buttons[1] = l.buttons[2];
+        }
+        l
     }
     pub fn dismiss(&mut self) {
         self.open = false;
@@ -70,10 +93,11 @@ impl Prompt {
         self.hover = None;
         match key {
             VK_ESCAPE => return Some(Choice::Cancel),
-            VK_RETURN | VK_SPACE => return Some(BUTTONS[self.focus].0),
+            VK_RETURN | VK_SPACE => return Some(self.buttons()[self.focus].0),
             VK_LEFT | VK_RIGHT | VK_TAB => {
                 let backwards = key == VK_LEFT || key == VK_TAB && shift;
-                self.focus = (self.focus + if backwards { 2 } else { 1 }) % 3;
+                let n = self.buttons().len();
+                self.focus = (self.focus + if backwards { n - 1 } else { 1 }) % n;
             }
             _ => (),
         }
@@ -83,18 +107,20 @@ impl Prompt {
         if !self.open || self.moving() {
             return None;
         }
-        let l = Layout::new(w, h);
-        self.hover = l.buttons.iter().position(|b| b.contains(x, y));
+        let l = self.layout(w, h);
+        self.hover = l.buttons[..self.buttons().len()]
+            .iter()
+            .position(|b| b.contains(x, y));
         if !click {
             return None;
         }
         if !l.area.contains(x, y) {
             return Some(Choice::Cancel);
         }
-        self.hover.map(|i| BUTTONS[i].0)
+        self.hover.map(|i| self.buttons()[i].0)
     }
     pub fn paint(&self, p: &Canvas, w: f32, h: f32, saving: bool) {
-        let l = Layout::new(w, h);
+        let l = self.layout(w, h);
         let a = l.area;
         let Some(panel) = self
             .island
@@ -103,7 +129,11 @@ impl Prompt {
             return;
         };
         let text = rgb(0xf8f6ff);
-        let accent = rgb(0xe8deff);
+        let accent = if self.force.is_some() {
+            rgb(0xff94aa)
+        } else {
+            rgb(0xe8deff)
+        };
         let dark = rgb(0x171822);
         let r = panel.radius + 6.;
         p.fill(p.area(), 0., rgb(0x050610).alpha(0.66 * panel.opacity));
@@ -113,25 +143,48 @@ impl Prompt {
         p.layer(panel.rows, (1. - panel.rows) * 6., || {
             p.brand(rect(a.x + 28., a.y + 29., 30., 23.), rgb(0xffd8d1));
             p.text(
-                "Close Luma?",
+                if self.force.is_some() {
+                    "Force quit game?"
+                } else {
+                    "Close Luma?"
+                },
                 rect(a.x + 72., a.y + 18., a.w - 96., 43.),
                 24.,
                 750,
                 text,
                 false,
             );
+            if let Some(game) = &self.force {
+                p.text(
+                    game,
+                    rect(a.x + 28., a.y + 58., a.w - 56., 25.),
+                    15.,
+                    600,
+                    text,
+                    false,
+                );
+            }
             p.text(
-                "Minimize to keep Luma running in the system tray.",
-                rect(a.x + 28., a.y + 66., a.w - 52., 30.),
+                if self.force.is_some() {
+                    "Unsaved progress may be lost. Check the game first."
+                } else {
+                    "Minimize to keep Luma running in the system tray."
+                },
+                rect(
+                    a.x + 28.,
+                    a.y + if self.force.is_some() { 84. } else { 66. },
+                    a.w - 52.,
+                    30.,
+                ),
                 15.,
                 450,
                 rgb(0xc1c1d3),
                 false,
             );
-            for (i, (choice, label)) in BUTTONS.iter().enumerate() {
+            for (i, (choice, label)) in self.buttons().iter().enumerate() {
                 let b = l.buttons[i];
                 let over = self.hover == Some(i);
-                let primary = *choice == Choice::Tray;
+                let primary = matches!(choice, Choice::Tray | Choice::Force);
                 let disabled = saving && *choice == Choice::Exit;
                 let bg = if primary {
                     if over {
@@ -147,8 +200,8 @@ impl Prompt {
                     text.alpha(0.)
                 };
                 p.fill(b, 20., bg);
-                if self.focus == i && self.hover.is_none() && !primary {
-                    p.stroke(b, 20., 1.5, accent);
+                if self.focus == i && self.hover.is_none() && (!primary || self.force.is_some()) {
+                    p.stroke(b.inset(-3., -3.), 23., 1.5, accent);
                 }
                 p.text(
                     if disabled { "Saving…" } else { label },
@@ -173,6 +226,18 @@ impl Prompt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn force_quit_defaults_to_cancel_and_requires_an_explicit_choice() {
+        let mut prompt = Prompt::default();
+        prompt.show_force("Test game", 123);
+        assert_eq!(prompt.key(VK_RETURN, false), Some(Choice::Cancel));
+        prompt.key(VK_TAB, false);
+        assert_eq!(prompt.key(VK_RETURN, false), Some(Choice::Force));
+        assert_eq!(prompt.key(VK_ESCAPE, false), Some(Choice::Cancel));
+        prompt.dismiss();
+        prompt.show();
+        assert_eq!(prompt.key(VK_RETURN, false), Some(Choice::Tray));
+    }
     #[test]
     fn default_tray_escape_and_keyboard_navigation() {
         let mut prompt = Prompt::default();

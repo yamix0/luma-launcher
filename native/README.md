@@ -2,7 +2,7 @@
 
 A standalone Windows x64 launcher written in Rust. It uses the existing Luma library and settings in `%APPDATA%\Luma`. Close the Electron version before using the same profile. Library edits, discoveries and playtime are saved in the background.
 
-Before the first change in each run, Luma saves the original library as `games.json.before-native-<timestamp>-<pid>.bak`. It updates the latest JSON by game ID, preserving hidden entries and extra fields. The native build reads preferences without rewriting `settings.json`.
+Before the first change in each run, Luma saves the original library as `games.json.before-native-<timestamp>-<pid>.bak`. It updates the latest JSON by game ID, preserving hidden entries and extra fields. Opening Settings leaves `settings.json` untouched. The first preference edit backs up an existing file as `settings.json.before-s9.bak`. Edits merge into the latest JSON on a worker thread, preserving unknown fields. Invalid JSON blocks saving.
 
 ## Run
 
@@ -21,7 +21,30 @@ Type to search by title, words or initials. Ctrl+F focuses the search field, Esc
 
 Select a card or use the left and right arrows to switch games. Choose View all or press Down to open the grid. Select a grid item for details. Press Esc to return and Enter or Space to play the selected game on the home screen. Add `--grid` or `--more` to a snapshot command to capture the grid or expanded game menu. The management smoke test launches a separate temporary library and checks edits and recovery through Win32 messages.
 
+## Settings Island
+
+On first launch, choose grid or featured view and set reduced motion. **Scan my libraries** opens the review panel and enables discovery. **Start with manual setup** opens the folder list with automatic scanning off. Change the startup view under **Appearance**. Existing profiles keep their settings.
+
+Use **Library → Scan folders** to save folders or drives and **Excluded folders** to skip entire subtrees. Ctrl-select multiple folders or drives. **Add game → Deep scan saved folders** scans these locations together. Whole drives are only traversed during Deep scan. **Deep scan…** is a one-time selection.
+
+**About & updates → Release notes** shows highlights and links to the full release history. Installed builds display the download, cancellation or install action directly in the panel. Confirm the restart before installation.
+
+Click the sliders in the Library header or press F10. Use the arrow keys and Enter to select a row. Esc returns one level.
+
+- **General** cycles the close behavior between Ask, Tray and Exit. Turn off Return after game to keep Luma minimized after play. Installed copies support Start with Windows for the current user.
+- **Appearance** controls animations, detected logos and full screen (F11). Windows reduced motion preferences take priority.
+- **Library** controls startup scanning, live discovery and saved scan folders. Removing a folder stops scanning that source without removing existing games. Changing either discovery switch also completes a pending legacy welcome step while keeping the other switch's effective state. Review is still required to import games.
+- **Artwork** controls automatic downloads and opens the SteamGridDB key editor. Local and cached artwork remain available when downloads are off. Manual searches can still go online.
+- **About & updates** shows the version and project link. Installed copies can check for updates. Download and installation remain separate actions.
+
+Run `./native/tests/management.ps1 -SettingsIsland` after building release to check mouse and keyboard interaction, full screen and preference preservation on a temporary profile. Use `--settings-preview --snapshot <file.png>` to capture the Settings panel.
+
 ## Managing games
+
+- In **More → Manage game**, choose **Locate missing game** or **Repair game path**. Select the Steam install folder or a game executable or shortcut. Luma keeps the original library ID, favorites, artwork and playtime.
+- **Uninstall game** opens Steam, the Epic library or Windows Installed apps. For portable games, inspect the game folder manually. Luma keeps the library entry.
+- In **Artwork → Manage artwork**, copy a cover to the background or the reverse, inspect sources or unlink individual images. Reset restores automatic selection. Source files and custom copies remain available.
+- **Settings → Artwork → Manage cache** reports download size and orphan count. Clean unused images preserves known entries, including hidden games. Clear all downloads removes cached artwork after confirmation. Custom files stay in place.
 
 - Open **More** to rename a game, edit its collection or open its folder. Enter saves and Esc cancels. Clear the collection name to remove the assignment.
 - **Artwork** can refresh automatically sourced images or choose a cover, background or logo. New selections are copied into `art/custom` beside the library. Existing external links are preserved. Keep the original files for old links or reselect them to create managed copies.
@@ -38,7 +61,29 @@ For an unrecognized local EXE, **Play** looks for `Launcher.exe` beside the game
 
 If the game exits early, Luma offers another method. Use **More → Launch settings → Find Launcher.exe** to switch manually. Direct and custom launcher trials for local EXEs only replace the saved preference after the tracked game process shows a non-dialog window for 15 seconds. This is a heuristic. A long splash screen may qualify and a game without a visible window may never qualify. The original EXE remains the playtime target unless you set **Track executable**. **Auto · Detect** clears a saved override. Store entries, publisher-managed games and added shortcuts retain their existing behavior.
 
+### When playtime starts
+
+For Wuthering Waves and Silver Palace, Auto Start waits up to 30 seconds for the official launcher. Kuro's disabled Processing button and Silver Palace's empty status label are loading states. Luma requires two matching, enabled Start controls on the foreground launcher before acting once. Updates, repairs, downloads, dialogs and unknown actions require manual handling.
+
+Luma checks that a separate launcher and its tracked game resolve to different executables, including shortcuts and hard links. A suggested nearby launcher must pass the scanner's Windows executable check. If the selected target is a launcher or updater, use **Track executable** to select the game client.
+
+For EXE tracking, Luma waits for the same process and game window to remain visible and enabled for 15 seconds. Standard dialogs, minimized windows and recognized splash windows do not qualify. Steam uses its app-specific Running flag for the same interval. A confirmed session includes the initial 15 seconds. Exiting before confirmation leaves playtime and Recent unchanged, even if a real play session was very short. A sustained custom error screen may still resemble a game.
+
+Direct launches wait up to 45 seconds for the EXE. During startup, a missing process gets three seconds to reappear at the same path. Changing the process or window resets confirmation.
+
 Run `./native/tests/management.ps1 -LaunchChoice` after building release to test an early exit, launcher recovery, delayed save, repeat launch and playtime using temporary Windows executables.
+
+### Game sessions
+
+While confirming a local game process, Luma checks its window every 100 ms. After confirmation it returns to a one-second tick. A background worker waits on a duplicate of the confirmed process handle and freezes the monotonic session clock on exit. The normal tick remains a fallback if the worker is unavailable.
+
+After launch confirmation the Running status shows the current session in hours, minutes and seconds. The timer includes the confirmation interval and continues across playtime saves. Open Luma from the tray and select the running game. Hover over Running to reveal **Stop game**. Clicking requests a normal close of the confirmed window. Save or exit prompts remain under the game's control.
+
+After six seconds, **Force quit** becomes available if the process is still running. It requires a separate confirmation with the game title and process ID. Cancel is selected by default. Force quitting can lose unsaved progress. Luma never terminates a process tree.
+
+Luma checks the original process handle, creation time, executable path and file identity. Sessions attached to an existing game, Steam sessions tracked only by app status, and unrelated tracking targets are read-only. If a matching process is ambiguous or inaccessible, quit from the game. Managed launcher Auto Close remains separate.
+
+Run `./native/tests/management.ps1 -SessionStop` after a release build to exercise the session controls with temporary Windows test programs.
 
 ### Auto Close
 
@@ -64,13 +109,21 @@ Run `./native/build.ps1` from the repository root with NSIS 3 on PATH, or pass `
 
 Setup uses the Electron per-user registration and existing install directory. Close Luma before running Setup manually. The updater passes `/S --updated --force-run` to replace the installed app and restart it. Uninstall leaves the entire profile in `%APPDATA%\Luma`.
 
-Run the migration test in a clean Windows account. The default fixture recreates the 0.1.6 registry entries and file layout. Pass `-Electron` with an external 0.1.6 installer to test the original release. Both paths compare every profile file by hash, check a locked executable and test removal and reinstallation. Add `-CheckRestart` on an interactive desktop to test automatic restart and cached installer cleanup.
+Run the migration test in a clean Windows account. The default fixture recreates the 0.1.6 registry entries and file layout. Pass `-Electron` with an external 0.1.6 installer to test the original release. Use `-Previous` with an older Rust installer for a cross-version upgrade. All paths compare every profile file by hash, check a locked executable and test removal and reinstallation. Add `-CheckRestart` on an interactive desktop to test automatic restart and cached installer cleanup.
 
 ```powershell
-.\native\tests\upgrade.ps1 -Native .\dist\Luma-Setup-0.1.7-x64.exe `
+.\native\tests\upgrade.ps1 -Native .\dist\Luma-Setup-0.1.8-x64.exe `
   -Binary .\native\target\x86_64-pc-windows-msvc\release\luma-native.exe
 cargo test --release --locked --manifest-path native/Cargo.toml -p luma-native github_release_lookup -- --ignored
 ```
+
+### In-app update trial
+
+The `ci/upgrade-018-*` workflow runs a third job with `-Previous`, `-CheckLibrary`, `-CheckRestart` and `-TestClient`. It installs the original 0.1.7 package on a disposable Windows runner, then substitutes a 0.1.7 executable built from `ce2345a` with only the two update endpoints redirected. The standard client reads a fixed stable feed and ignores prereleases.
+
+The test client fetches the manifest and installer from the same immutable GitHub commit. The runner starts with an empty cache, activates Download, checks the staged SHA-256, confirms the install dialog and waits for a new library window with `--updated`. The app launches NSIS. The runner then verifies cache cleanup and compares the synthetic profile with its original hashes.
+
+The CI branch includes the endpoint diff in `packages/test-client-017.patch`. For a new candidate, pin the feed and setup together, rebuild the test client and refresh the workflow hashes. Keep the test executable out of release packages.
 
 ## Read-only local scan preview
 
@@ -91,7 +144,7 @@ The local scanner recognizes Unity layouts, Unreal Win64 shipping builds with pa
 
 ## Deep scan
 
-Choose **Add game → Deep scan…** and select one drive or folder. Luma displays the current folder, folders checked, possible games and unreadable folders. **Cancel** or Esc discards the preview. Check the EXE for each game before clicking **Add selected**. The location is used once and is never registered for live discovery.
+Choose **Add game → Deep scan…** and select one or more drives or folders. Luma displays the current folder, folders checked, possible games and unreadable folders. **Cancel** or Esc discards the preview. Check the EXE for each game before clicking **Add selected**. The location is used once and is never registered for live discovery.
 
 Deep scan searches local files within the selection. It also recognizes Godot sidecar packs, Ren'Py scripts and RPG Maker data. Use F5 for store manifests and system shortcuts.
 
@@ -99,13 +152,13 @@ For extracted games, select the game folder or its parent so that both binaries 
 
 The scanner favors EXE names matching the game folder, recognizes graphics and architecture suffixes and prefers x64 among equivalent variants. Close matches prompt you to check the path with **Choose EXE**. **Portable · Review** rows start unchecked. Select the row and click **Add selected** to import it. **In library** rows are locked to prevent duplicates. Detection does not verify the safety of a download.
 
-One worker walks up to 250,000 folders, skipping child links, common system directories and caches. It reuses SQLite executable checks without storing a drive-wide directory index. If the limit is reached, scan smaller folders individually.
+One worker walks up to 250,000 folders per root, skipping child links, common system directories and caches. It reuses SQLite executable checks without storing a drive-wide directory index. If the limit is reached, scan smaller folders individually.
 
 For a read-only JSON preview, run `./native/target/release/luma-scan.exe --deep "D:\Games"`. Progress goes to stderr. Only `--deep` accepts a drive root as a positional argument.
 
 ## Discovery and artwork
 
-Press F5 or select Scan libraries in the top-right menu. Fresh profiles enable background discovery. Luma honors `auto` for startup, `liveDiscovery` for folder notifications, `roots` for additional folders and `ignored` for skipped paths. If `liveDiscovery` is absent, it follows `auto`. Pending legacy setup (`welcome: true`) suppresses both. The `--snapshot` and `--benchmark` modes disable automatic scans, SQLite caching and internet downloads.
+Press F5 or select Scan libraries in the top-right menu. Choose Scan my libraries on first launch to enable background discovery. Luma honors `auto` for startup, `liveDiscovery` for folder notifications, `roots` for additional folders and `ignored` for skipped paths. If `liveDiscovery` is absent, it follows `auto`. Pending legacy setup (`welcome: true`) suppresses both. The `--snapshot` and `--benchmark` modes disable automatic scans, SQLite caching and internet downloads.
 
 Windows file notifications cover game folders and subfolders, store libraries, Start Menu shortcuts and Desktop links. Luma groups installation events until two seconds of quiet, with a 15-second limit per burst. While a game session or preview is active, the next background scan waits. A 30-minute idle reconciliation catches missed changes and refreshes watch locations. A background result appears as a count in the library. Press F5 to review it.
 
@@ -123,7 +176,7 @@ For local Genshin Impact, Petit Planet, Honkai Star Rail, Zenless Zone Zero and 
 
 ### SteamGridDB (optional)
 
-Open **Settings → SteamGridDB API key**, paste a [personal API key](https://www.steamgriddb.com/profile/preferences/api) with Ctrl+V and select **Verify & save**. Luma checks the key before replacing the saved credential in Windows Credential Manager. **Remove** asks for confirmation. If no key is saved, Luma still honors the `STEAMGRIDDB_API_KEY` environment variable.
+Open **Settings → Artwork → SteamGridDB key**, paste a [personal API key](https://www.steamgriddb.com/profile/preferences/api) with Ctrl+V and select **Verify & save**. Luma checks the key before replacing the saved credential in Windows Credential Manager. **Remove** asks for confirmation. If no key is saved, Luma still honors the `STEAMGRIDDB_API_KEY` environment variable.
 
 **More → Artwork → Find artwork** keeps linked files and tries local, cached, publisher and Steam sources before using SteamGridDB. Automatic matching uses store IDs or a unique normalized title. Requests may include the game title or store ID. Only the SteamGridDB API receives the key.
 

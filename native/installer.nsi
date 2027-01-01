@@ -184,6 +184,10 @@ Section "Uninstall"
   Delete "$INSTDIR\Uninstall Luma.exe"
   Delete "$SMPROGRAMS\Luma.lnk"
   Delete "$DESKTOP\Luma.lnk"
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Luma"
+  ${If} $0 == '"$INSTDIR\Luma.exe"'
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Luma"
+  ${EndIf}
   DeleteRegKey HKCU "${UNINSTALL}"
   DeleteRegKey HKCU "${INSTALL}"
   RMDir "$INSTDIR"

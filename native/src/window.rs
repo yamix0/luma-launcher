@@ -32,6 +32,7 @@ use windows::{
 #[derive(Clone, Copy)]
 enum FileChoice {
     Scan,
+    Locate,
     Game,
     Artwork,
     Launcher,
@@ -89,6 +90,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         },
+        WM_SYSKEYDOWN if w.0 == VK_F10.0 as usize => {
+            EVENTS.with(|events| events.borrow_mut().push_back((WM_KEYDOWN, w, l)));
+        }
         WM_SIZE | WM_CLOSE | WM_TIMER | WM_MOUSEMOVE | MOUSE_LEAVE | WM_LBUTTONDOWN
         | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_KEYDOWN | WM_CHAR | IMAGES | BENCH | TRAY | SCAN
         | UPDATE | SAVED | ART_FOUND => {
@@ -167,6 +171,7 @@ fn size(hwnd: HWND) -> windows::core::Result<(f32, f32, f32)> {
 }
 
 pub struct App {
+    fullscreen: crate::settings::Fullscreen,
     pub view: View,
     pub art: Artwork,
     renderer: Renderer,
@@ -183,6 +188,7 @@ pub struct App {
     closing: bool,
     hwnd: HWND,
     session: Option<Session>,
+    force_pending: Option<crate::playback::Identity>,
     minimized: bool,
     tray: Option<Tray>,
     icon: HICON,
@@ -308,6 +314,39 @@ impl App {
             match VIRTUAL_KEY(key) {
                 VK_ESCAPE => self.view.editor = None,
                 VK_RETURN => self.save_editor(),
+                _ => {}
+            }
+            return true;
+        }
+        if key == VK_F11.0 {
+            self.change_setting(crate::settings::Change::Flag(
+                "fullscreen",
+                !self.profile.fullscreen,
+            ));
+            return true;
+        }
+        if key == VK_F10.0 && !self.view.detail {
+            self.view.settings.go(crate::settings::Page::Home);
+            self.view.menu = Some(Menu::Library);
+            self.view.focused = false;
+            return true;
+        }
+        if self.view.menu == Some(Menu::Library) {
+            let s = &mut self.view.settings;
+            let len = s.labels().len();
+            match VIRTUAL_KEY(key) {
+                VK_ESCAPE | VK_BACK => {
+                    if !s.back() {
+                        self.view.menu = None;
+                    }
+                }
+                VK_UP => s.selected = Some(s.selected.map_or(len - 1, |i| (i + len - 1) % len)),
+                VK_DOWN | VK_TAB => s.selected = Some(s.selected.map_or(0, |i| (i + 1) % len)),
+                VK_RETURN | VK_SPACE => {
+                    if let Some(i) = s.selected {
+                        self.setting_action(i);
+                    }
+                }
                 _ => {}
             }
             return true;
@@ -546,17 +585,18 @@ impl App {
                 } else if add.contains(x, y) && menu != Menu::Add {
                     v.menu = Some(Menu::Add);
                 } else if v.scan.contains(x, y) && menu != Menu::Library {
+                    v.settings.go(crate::settings::Page::Home);
                     v.menu = Some(Menu::Library);
                 }
                 return;
             }
             match (menu, item) {
                 (Menu::Add, Some(0)) => self.add_game(),
+                (Menu::Add, Some(4)) => self.deep_saved(),
                 (Menu::Add, Some(3)) => self.choose_deep_scan(),
                 (Menu::Add, Some(2)) => self.start_scan(true, true),
-                (Menu::Add, Some(1)) | (Menu::Library, Some(0)) => self.scan(),
-                (Menu::Library, Some(1)) => self.open_gallery(None),
-                (Menu::Library, Some(2)) => self.update(true),
+                (Menu::Add, Some(1)) => self.scan(),
+                (Menu::Library, Some(i)) => self.setting_action(i),
                 (Menu::Source, None) if v.view_button().contains(x, y) => {
                     self.scroll_target = None;
                     v.toggle_layout(self.effects.island, Instant::now());
@@ -621,6 +661,7 @@ impl App {
                 .is_some_and(|p| p.bounds.contains(x, y))
             {
                 if v.scan.contains(x, y) {
+                    v.settings.go(crate::settings::Page::Home);
                     v.menu = Some(Menu::Library);
                 }
                 return;
@@ -644,6 +685,7 @@ impl App {
                 return;
             }
             if v.scan.contains(x, y) {
+                v.settings.go(crate::settings::Page::Home);
                 v.menu = Some(Menu::Library);
                 return;
             }
@@ -783,7 +825,62 @@ impl App {
                 }
                 return v.open_more(Page::Launch);
             }
-            (Page::Main, 4) => return self.open_folder(),
+            (Page::Main, 4) => return v.open_more(Page::Manage),
+            (Page::Manage, 1) | (Page::Uninstall, 2) => return self.open_folder(),
+            (Page::Manage, 2) => {
+                let old = g.file.clone();
+                let picked = if g.steam.is_some() {
+                    self.folder_dialog(
+                        w!("Locate the Steam game folder"),
+                        w!("Select folder"),
+                        false,
+                    )
+                    .ok()
+                    .and_then(|mut paths| paths.pop())
+                } else {
+                    self.choose_file(FileChoice::Locate)
+                };
+                let Some(path) = picked else { return };
+                Management::Relocate(old, path)
+            }
+            (Page::Manage, 3) => return v.open_more(Page::Uninstall),
+            (Page::Uninstall, 1) => {
+                if self.session.is_some() || self.writer.busy() {
+                    v.error = Some("Finish the game or pending save first.".into());
+                    return;
+                }
+                let target = if let Some(app) = g
+                    .steam
+                    .as_ref()
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    format!("steam://uninstall/{app}")
+                } else if g.epic.is_some() {
+                    v.error = Some("Choose Uninstall in the Epic library.".into());
+                    "com.epicgames.launcher://library".into()
+                } else if g.portable {
+                    return self.open_folder();
+                } else {
+                    v.error = Some("Select your game in Installed apps.".into());
+                    "ms-settings:appsfeatures".into()
+                };
+                if unsafe {
+                    windows::Win32::UI::Shell::ShellExecuteW(
+                        Some(self.hwnd),
+                        w!("open"),
+                        &HSTRING::from(target),
+                        None,
+                        None,
+                        SW_SHOWNORMAL,
+                    )
+                }
+                .0 as isize
+                    <= 32
+                {
+                    v.error = Some("Could not open the uninstall manager.".into());
+                }
+                return;
+            }
             (Page::Main, 5) => Management::Hide(!g.hidden && !g.removed),
             (Page::Main, 6) => {
                 let prompt=HSTRING::from(format!("Remove {} from your library?\n\nGame files, artwork and playtime will be kept. Restore it from the Removed filter.",g.title));
@@ -800,6 +897,22 @@ impl App {
                 }
                 Management::Remove
             }
+            (Page::ArtTools, 0) => return v.open_more(Page::Artwork),
+            (Page::ResetArt, 0) => return v.open_more(Page::ArtTools),
+            (Page::ArtTools, 1 | 2) => {
+                Management::SyncArt(if i == 1 { Kind::Cover } else { Kind::Hero })
+            }
+            (Page::ArtTools, 3) => {
+                let task = crate::profile::Maintenance::Sources(g.id.clone());
+                return self.maintenance(task);
+            }
+            (Page::ArtTools, 4) => return v.open_more(Page::ResetArt),
+            (Page::ResetArt, 1..=5) => Management::ClearArt(
+                [Kind::Cover, Kind::Hero, Kind::Logo, Kind::Icon]
+                    .get(i - 1)
+                    .copied(),
+            ),
+            (Page::Artwork, 6) => return v.open_more(Page::ArtTools),
             (_, 0) => return v.open_more(Page::Main),
             (Page::Artwork, 5) => return self.open_gallery(Some(id)),
             (Page::Artwork, 1) => return self.find_artwork(id),
@@ -833,6 +946,10 @@ impl App {
         };
         let v = &mut self.view;
         let g = &v.games[id];
+        if let Err(err) = crate::playback::validate_selection(g, &action) {
+            v.error = Some(err.to_string());
+            return;
+        }
         if v.page == Page::Launch
             && !v.managed_launch()
             && g.file
@@ -960,6 +1077,7 @@ impl App {
             lpstrTitle: match choice {
                 FileChoice::Artwork => w!("Choose artwork"),
                 FileChoice::Game => w!("Add a game"),
+                FileChoice::Locate => w!("Locate game executable or shortcut"),
                 FileChoice::Launcher => w!("Choose launcher"),
                 FileChoice::Watch => w!("Choose game executable to track"),
                 FileChoice::Scan => w!("Choose EXE for direct launch"),
@@ -1062,23 +1180,210 @@ impl App {
             updater.check();
         } else if let Some(label) = self.view.update_label.as_deref() {
             if updater.ready_to_install()
-                && unsafe {
-                    MessageBoxW(
-                        Some(self.hwnd),
-                        w!("Install the update and restart Luma?"),
-                        TITLE,
-                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
-                    )
-                } != IDYES
+                && !(self.view.menu == Some(Menu::Library)
+                    && self.view.settings.page == crate::settings::Page::Install)
             {
+                self.view.menu = Some(Menu::Library);
+                self.view.settings.go(crate::settings::Page::Install);
                 return;
+            }
+            if updater.ready_to_install() {
+                self.view.settings.go(crate::settings::Page::About);
             }
             updater.activate(label);
         }
         self.view.update_label = Some(updater.label());
     }
 
+    fn change_setting(&mut self, change: crate::settings::Change) {
+        if self.view.settings.saving || self.closing {
+            return;
+        }
+        self.view.error = None;
+        match self.writer.settings(change) {
+            Ok(()) => self.view.settings.saving = true,
+            Err(e) => self.view.error = Some(e.to_string()),
+        }
+    }
+    fn maintenance(&mut self, task: crate::profile::Maintenance) {
+        self.view.menu = None;
+        if self.writer.busy() || self.finding || self.scanner.busy {
+            self.view.error = Some("Finish the current operation first.".into());
+            return;
+        }
+        self.view.error = None;
+        if let Err(e) = self.writer.maintenance(task) {
+            self.view.error = Some(e.to_string())
+        }
+    }
+    fn setting_action(&mut self, i: usize) {
+        use crate::settings::{Change as Pref, Page::*};
+        let s = &mut self.view.settings;
+        self.view.menu = Some(Menu::Library);
+        if s.saving {
+            return;
+        }
+        if s.page == Welcome {
+            match i {
+                0 | 1 => {
+                    if i == 0 {
+                        s.grid = !s.grid
+                    } else {
+                        s.reduced = !s.reduced
+                    };
+                    s.switch = Some((i, Instant::now()));
+                }
+                2 | 3 => {
+                    s.finish_scan = Some(i == 2);
+                    let setup = Pref::Setup {
+                        scan: i == 2,
+                        grid: s.grid,
+                        motion: !s.reduced,
+                    };
+                    self.change_setting(setup);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if s.page != Home && i == 0 {
+            s.back();
+            return;
+        }
+        if let Some((key, on)) = s.toggle(i) {
+            return self.change_setting(Pref::Flag(key, !on));
+        }
+        let p = &self.profile;
+        match (s.page, i) {
+            (Home, 0..=4) => s.go([General, Appearance, Library, Artwork, About][i]),
+            (General, 1) => self.change_setting(Pref::Close(if p.tray {
+                "exit"
+            } else if p.ask {
+                "tray"
+            } else {
+                "ask"
+            })),
+            (General, 3) => {
+                if let Some(on) = s.startup {
+                    self.change_setting(Pref::Startup(!on));
+                }
+            }
+            (Library, 3 | 4) => {
+                s.folder = 0;
+                s.go(if i == 3 { Folders } else { Excluded })
+            }
+            (Folders | Excluded, 1) => self.pick_folder(true),
+            (Folders | Excluded, 2 | 3) if !s.folders(p).is_empty() => {
+                let len = s.folders(p).len();
+                s.folder = (s.folder + if i == 2 { len - 1 } else { 1 }) % len;
+            }
+            (Folders | Excluded, 4) => {
+                if let Some(path) = s.folders(p).get(s.folder) {
+                    let prompt = HSTRING::from(format!(
+                        "Remove {} from this list? Game files and library entries will be kept.",
+                        path.display()
+                    ));
+                    if unsafe {
+                        MessageBoxW(
+                            Some(self.hwnd),
+                            &prompt,
+                            TITLE,
+                            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                        )
+                    } == IDYES
+                    {
+                        let change = Pref::Folders(s.field(), vec![path.clone()], true);
+                        self.change_setting(change);
+                    }
+                }
+            }
+            (Artwork, 4) => s.go(Cache),
+            (Cache, 1) => self.maintenance(crate::profile::Maintenance::Inspect),
+            (Cache, 2) => self.maintenance(crate::profile::Maintenance::Clean),
+            (Cache, 3) => s.go(ClearCache),
+            (ClearCache, 1) => self.maintenance(crate::profile::Maintenance::Clear),
+            (About, 1) => {}
+            (About, 3) if !s.installed => {}
+            (About, 3) | (Install, 1) => self.update(false),
+            (About, 4) => s.go(Notes),
+            (Notes, 4) | (About, 2) | (Artwork, 3) => {
+                let path = if s.page == Notes {
+                    HSTRING::from("https://github.com/yamix0/luma-launcher/releases")
+                } else if s.page == About {
+                    HSTRING::from("https://github.com/yamix0/luma-launcher")
+                } else {
+                    HSTRING::from(p.path.with_file_name("art").as_os_str())
+                };
+                if unsafe {
+                    windows::Win32::UI::Shell::ShellExecuteW(
+                        Some(self.hwnd),
+                        w!("open"),
+                        &path,
+                        None,
+                        None,
+                        SW_SHOWNORMAL,
+                    )
+                }
+                .0 as isize
+                    <= 32
+                {
+                    self.view.error = Some("Could not open this location.".into());
+                }
+            }
+            (Home, 5) | (Library, 5) | (Artwork, 2) => {
+                self.view.menu = None;
+                match (s.page, i) {
+                    (Home, 5) => self.scan(),
+
+                    (Library, 5) => self.choose_deep_scan(),
+                    (Artwork, 2) => self.open_gallery(None),
+                    _ => self.update(true),
+                }
+            }
+            _ => {}
+        }
+    }
     fn choose_deep_scan(&mut self) {
+        self.pick_folder(false);
+    }
+    fn folder_dialog(
+        &self,
+        title: windows::core::PCWSTR,
+        action: windows::core::PCWSTR,
+        multi: bool,
+    ) -> windows::core::Result<Vec<PathBuf>> {
+        use windows::Win32::UI::Shell::*;
+        unsafe {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            dialog.SetOptions(
+                dialog.GetOptions()?
+                    | FOS_PICKFOLDERS
+                    | if multi {
+                        FOS_ALLOWMULTISELECT
+                    } else {
+                        Default::default()
+                    }
+                    | FOS_FORCEFILESYSTEM
+                    | FOS_PATHMUSTEXIST
+                    | FOS_DONTADDTORECENT
+                    | FOS_NOCHANGEDIR,
+            )?;
+            dialog.SetTitle(title)?;
+            dialog.SetOkButtonLabel(action)?;
+            dialog.Show(Some(self.hwnd))?;
+            let list = dialog.GetResults()?;
+            (0..list.GetCount()?)
+                .map(|i| {
+                    let raw = list.GetItemAt(i)?.GetDisplayName(SIGDN_FILESYSPATH)?;
+                    let path = raw.to_string();
+                    CoTaskMemFree(Some(raw.0.cast()));
+                    Ok(PathBuf::from(path?))
+                })
+                .collect()
+        }
+    }
+    fn pick_folder(&mut self, save: bool) {
         if self.session.is_some()
             || self.scanner.busy
             || self.updater.as_ref().is_some_and(|u| u.installing())
@@ -1086,44 +1391,48 @@ impl App {
             self.view.error = Some("Finish the current game, scan or update first.".into());
             return;
         }
-        let pick = || -> windows::core::Result<PathBuf> {
-            use windows::Win32::UI::Shell::*;
-            unsafe {
-                let dialog: IFileOpenDialog =
-                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-                dialog.SetOptions(
-                    dialog.GetOptions()?
-                        | FOS_PICKFOLDERS
-                        | FOS_FORCEFILESYSTEM
-                        | FOS_PATHMUSTEXIST
-                        | FOS_DONTADDTORECENT
-                        | FOS_NOCHANGEDIR,
-                )?;
-                dialog.SetTitle(w!("Deep scan — Choose a drive or folder"))?;
-                dialog.SetOkButtonLabel(w!("Scan"))?;
-                dialog.Show(Some(self.hwnd))?;
-                let raw = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
-                let path = raw.to_string();
-                CoTaskMemFree(Some(raw.0.cast()));
-                Ok(PathBuf::from(path?))
-            }
+        let title = if save {
+            w!("Choose folders or drives · Ctrl to select multiple")
+        } else {
+            w!("Deep scan — Choose drives or folders")
         };
-        match pick() {
-            Ok(path) => {
-                self.view.clear_pointer();
-                self.scroll_target = None;
-                self.view.error = None;
-                self.view.scan_status = None;
-                self.view.review.begin(false);
-                self.view.review.deep = Some(luma_native::Progress {
-                    current: path.clone(),
-                    ..Default::default()
-                });
-                self.scanner.deep_scan(self.profile.clone(), path);
-            }
+        let action = if save { w!("Add folder") } else { w!("Scan") };
+        match self.folder_dialog(title, action, true) {
+            Ok(paths) if save => self.change_setting(crate::settings::Change::Folders(
+                self.view.settings.field(),
+                paths,
+                false,
+            )),
+            Ok(paths) => self.deep_paths(paths),
             Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => (),
-            Err(_) => self.view.error = Some("Could not select a drive or folder.".into()),
+            Err(_) => self.view.error = Some("Could not select folders.".into()),
         }
+    }
+    fn deep_saved(&mut self) {
+        self.deep_paths(self.profile.roots.clone())
+    }
+    fn deep_paths(&mut self, paths: Vec<PathBuf>) {
+        if self.session.is_some()
+            || self.scanner.busy
+            || self.updater.as_ref().is_some_and(|u| u.installing())
+        {
+            self.view.error = Some("Finish the current task first.".into());
+            return;
+        }
+        let Some(path) = paths.first() else {
+            self.view.error = Some("Add scan folders in Settings › Library first.".into());
+            return;
+        };
+        self.view.clear_pointer();
+        self.scroll_target = None;
+        self.view.error = None;
+        self.view.scan_status = None;
+        self.view.review.begin(false);
+        self.view.review.deep = Some(luma_native::Progress {
+            current: path.clone(),
+            ..Default::default()
+        });
+        self.scanner.deep_scan(self.profile.clone(), paths);
     }
     fn scan(&mut self) {
         self.start_scan(true, false);
@@ -1285,6 +1594,72 @@ impl App {
                 }
             }
             match edit {
+                Edit::ArtworkInfo(msg) => {
+                    if result.is_ok() {
+                        self.view.scan_status = Some(msg);
+                    }
+                }
+                Edit::Settings(next) => {
+                    self.view.settings.saving = false;
+                    let setup = self.view.settings.finish_scan.take();
+                    if let Some(next) = next {
+                        if setup.is_some()
+                            || next.live != self.profile.live
+                            || next.excluded != self.profile.excluded
+                            || next.roots != self.profile.roots
+                        {
+                            self.scanner.configure(
+                                Locations::system(next.roots.clone()),
+                                next.excluded.clone(),
+                                next.live,
+                            );
+                        }
+                        if next.online != self.profile.online {
+                            self.art.set_online(next.online);
+                        }
+                        if next.scanned_logos != self.profile.scanned_logos {
+                            self.art.clear();
+                        }
+                        if next.motion != self.profile.motion {
+                            self.effects = crate::effects::Effects::new(next.motion, None);
+                            self.scroll_target = None;
+                            self.press = None;
+                        }
+                        if next.fullscreen != self.profile.fullscreen {
+                            if let Err(err) = self.fullscreen.apply(self.hwnd, next.fullscreen) {
+                                self.view.error = Some(err.to_string());
+                            }
+                        }
+                        let s = &mut self.view.settings;
+                        let switches: Vec<_> = (0..s.labels().len()).map(|i| s.toggle(i)).collect();
+                        let previous_startup = s.startup;
+                        s.folder = s.folder.min(s.folders(&next).len().saturating_sub(1));
+                        s.profile = Some((*next).clone());
+                        if s.installed {
+                            s.startup = crate::settings::startup();
+                        }
+                        if let Some(index) = switches.iter().enumerate().position(|(i, old)| {
+                            *old != s.toggle(i)
+                                || (s.page == crate::settings::Page::General
+                                    && i == 3
+                                    && previous_startup != s.startup)
+                        }) {
+                            s.switch = Some((index, Instant::now()));
+                        }
+                        self.profile = *next;
+                        if let Some(scan) = setup {
+                            self.view.menu = None;
+                            self.view.show_all(self.profile.grid);
+                            if scan {
+                                self.scan()
+                            } else {
+                                self.view.menu = Some(Menu::Library);
+                                self.view.settings.folder = 0;
+                                self.view.settings.go(crate::settings::Page::Folders);
+                            }
+                        }
+                    }
+                }
                 Edit::Add(game) if result.is_ok() => {
                     self.view.games.push(*game);
                     self.view.query.clear();
@@ -1322,7 +1697,8 @@ impl App {
                 }
                 Edit::Reload(id, Some(game)) if result.is_ok() => {
                     let old = &self.view.games[id];
-                    let images_changed = old.icon != game.icon
+                    let images_changed = old.file != game.file
+                        || old.icon != game.icon
                         || old.image != game.image
                         || old.hero != game.hero
                         || old.logo != game.logo
@@ -1377,6 +1753,32 @@ impl App {
             self.view.error = Some(e.to_string());
         }
     }
+    fn stop_game(&mut self) {
+        use crate::playback::StopState;
+        self.cancel_auto_hide();
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        self.view.error = None;
+        let result = match s.stop_state() {
+            StopState::Ready => s.request_stop(),
+            StopState::CanForce => s.force_candidate().map(|identity| {
+                self.force_pending = Some(identity);
+                self.view.clear_pointer();
+                self.view
+                    .close_prompt
+                    .show_force(&self.view.games[s.id].title, identity.pid);
+            }),
+            StopState::Unavailable => {
+                Err("Cannot verify a unique game process. Exit from the game.".into())
+            }
+            _ => return,
+        };
+        self.view.stop_state = s.stop_state();
+        if let Err(err) = result {
+            self.view.error = Some(err.to_string());
+        }
+    }
     fn play(&mut self) {
         if self.updater.as_ref().is_some_and(|u| u.installing()) {
             return;
@@ -1387,6 +1789,8 @@ impl App {
         if let Some(s) = &self.session {
             if s.id == id && !s.playing() {
                 self.end_session();
+            } else if s.id == id && self.view.stop_state != crate::playback::StopState::Quitting {
+                self.stop_game();
             }
             return;
         }
@@ -1427,6 +1831,7 @@ impl App {
         let Some(session) = self.session.as_mut() else {
             return;
         };
+        let confirming = session.confirming_window();
         if let Err(e) = session.tick() {
             self.view.error = Some(e.to_string());
             if !session.playing() {
@@ -1436,6 +1841,21 @@ impl App {
                 self.restore();
             }
             return;
+        }
+        // Sample only the short window-confirmation phase more closely.
+        if confirming != session.confirming_window() {
+            unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    TICK,
+                    if session.confirming_window() {
+                        100
+                    } else {
+                        1000
+                    },
+                    None,
+                );
+            }
         }
         let started = self.view.waiting && session.playing();
         if let Some(change) = session.confirmed_choice() {
@@ -1449,6 +1869,8 @@ impl App {
             }
         }
         self.view.waiting = !session.playing();
+        self.view.session_ms = session.elapsed();
+        self.view.stop_state = session.stop_state();
         self.view.launch_hint = session.launch_hint();
         self.view.elapsed = session.unsaved();
         if started && !self.closing && !self.view.close_prompt.blocks() {
@@ -1504,6 +1926,11 @@ impl App {
         }
     }
     fn end_session(&mut self) {
+        if self.force_pending.take().is_some() {
+            self.view.close_prompt.dismiss();
+        }
+        self.view.stop_state = Default::default();
+        self.view.session_ms = 0;
         self.cancel_auto_hide();
         self.session = None;
         self.view.playing = None;
@@ -1521,7 +1948,7 @@ impl App {
     fn hide(&mut self, automatic: bool) {
         self.cancel_auto_hide();
         self.view.reset_island();
-        self.auto_return = automatic;
+        self.auto_return = automatic && self.profile.return_after;
         if self.tray.is_none() {
             self.tray = Tray::new(self.hwnd, self.icon).ok();
         }
@@ -1554,6 +1981,10 @@ impl App {
     }
 
     fn request_close(&mut self) {
+        if self.force_pending.take().is_some() {
+            self.view.close_prompt.dismiss();
+            return;
+        }
         if self.profile.tray {
             self.hide(false);
             return;
@@ -1573,12 +2004,24 @@ impl App {
     }
 
     fn choose_close(&mut self, choice: Choice) {
+        if let Some(identity) = self.force_pending.take() {
+            self.view.close_prompt.dismiss();
+            if choice == Choice::Force {
+                if let Some(s) = self.session.as_mut() {
+                    if let Err(err) = s.force_quit(identity) {
+                        self.view.error = Some(err.to_string());
+                    }
+                    self.view.stop_state = s.stop_state();
+                }
+            }
+            return;
+        }
         if choice == Choice::Exit && self.scanner.saving {
             return;
         }
         self.view.close_prompt.dismiss();
         match choice {
-            Choice::Cancel => (),
+            Choice::Cancel | Choice::Force => (),
             Choice::Tray => {
                 self.view.close_prompt = Default::default();
                 self.hide(false);
@@ -1682,9 +2125,25 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut grid_mode = false;
     let mut close_preview = false;
     let mut more_preview = false;
+    let mut display = None;
+    let mut preview_page = crate::settings::Page::Home;
+    let mut settings_preview = false;
     let mut scan_preview = false;
     let mut custom = false;
     while let Some(opt) = args.next() {
+        if opt == "--welcome-preview" || opt == "--about-preview" {
+            settings_preview = true;
+            preview_page = if opt == "--welcome-preview" {
+                crate::settings::Page::Welcome
+            } else {
+                crate::settings::Page::About
+            };
+            continue;
+        }
+        if opt == "--settings-preview" {
+            settings_preview = true;
+            continue;
+        }
         if opt == "--close-preview" {
             close_preview = true;
             continue;
@@ -1712,10 +2171,35 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 custom = true;
             }
             Some("--benchmark") => benchmark = Some(path),
+            Some("--display") => {
+                let parts = path
+                    .to_string_lossy()
+                    .split('x')
+                    .map(str::parse::<u32>)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let [w, h, dpi] = parts.as_slice() else {
+                    return Err("Expected WIDTHxHEIGHTxDPI".into());
+                };
+                if !(96..=288).contains(dpi)
+                    || *w > 4096
+                    || *h > 2400
+                    || *w * 96 < 640 * dpi
+                    || *h * 96 < 360 * dpi
+                {
+                    return Err("Unsupported snapshot dimensions".into());
+                }
+                display = Some((*w, *h, *dpi));
+            }
             Some("--snapshot") => output = Some(path),
             Some("--detail") => detail = Some(path.to_string_lossy().into_owned()),
             _ => return Err("Use --library <games.json> or --snapshot <file.png>".into()),
         }
+    }
+    if display.is_some() && output.is_none() {
+        return Err("--display requires --snapshot".into());
+    }
+    if settings_preview && output.is_none() {
+        return Err("Use --settings-preview with --snapshot".into());
     }
     if close_preview && output.is_none() {
         return Err("Use --close-preview with --snapshot".into());
@@ -1770,7 +2254,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let scanner = Scanner::new(
         Locations::system(profile.roots.clone()),
-        profile.live && !isolated,
+        profile.excluded.clone(),
+        profile.live && !isolated && !profile.welcome,
         !isolated,
         move |changed| unsafe {
             let _ = PostMessageW(
@@ -1783,12 +2268,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     let art = Artwork::new(
         profile.path.with_file_name("art/native"),
-        !isolated,
+        !isolated && profile.online,
         move || unsafe {
             let _ = PostMessageW(Some(HWND(handle as *mut _)), IMAGES, WPARAM(0), LPARAM(0));
         },
     );
     let mut app = App {
+        fullscreen: Default::default(),
         view: View::new(games, width, height),
         art,
         renderer,
@@ -1807,6 +2293,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         updater,
         hwnd,
         session: None,
+        force_pending: None,
         minimized: false,
         icon,
         tray: None,
@@ -1815,7 +2302,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     app.view.update_label = app.updater.as_ref().map(|u| u.label());
-    if benchmark.is_some() || grid_mode {
+    app.view.settings.profile = Some(app.profile.clone());
+    app.view.settings.installed = app.updater.is_some();
+    if app.updater.is_some() {
+        app.view.settings.startup = crate::settings::startup();
+    }
+    if benchmark.is_some() || grid_mode || (!isolated && app.profile.grid && detail.is_none()) {
         app.view.show_all(true);
     }
     if app.updater.is_some() {
@@ -1834,6 +2326,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if scan_preview {
         app.scan();
+    } else if app.profile.welcome && !isolated {
+        app.view.menu = Some(Menu::Library);
+        app.view.settings.go(crate::settings::Page::Welcome);
+        app.view.settings.reduced = !app.profile.motion;
+        app.view.settings.grid = app.profile.grid;
     } else if app.profile.auto && !isolated {
         app.background_scan();
     }
@@ -1841,6 +2338,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     app.paint(false)?;
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+    if !isolated && app.profile.fullscreen {
+        app.fullscreen.apply(hwnd, true)?;
     }
     let mut bench = benchmark.map(|dir| crate::benchmark::Benchmark::new(dir, start, hwnd));
     if let Some(b) = bench.as_mut() {
@@ -1859,6 +2359,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if more_preview {
                     app.view.open_more(Page::Main);
+                    app.view.sync_islands(false, Instant::now());
+                }
+                if let Some((w, h, dpi)) = display {
+                    app.scale = dpi as f32 / 96.;
+                    app.view.resize(w as f32 / app.scale, h as f32 / app.scale);
+                    app.view.sync_islands(false, Instant::now());
+                }
+                if settings_preview {
+                    app.view.settings.page = preview_page;
+                    app.view.menu = Some(Menu::Library);
                     app.view.sync_islands(false, Instant::now());
                 }
                 let size = rect(0., 0., app.view.width, app.view.height);
@@ -1904,6 +2414,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let events = EVENTS.with(|q| q.take());
         for (event, w, l) in events {
             if app.closing && !matches!(event, SAVED | WM_TIMER) {
+                continue;
+            }
+            if event == WM_KEYDOWN
+                && l.0 & (1 << 30) != 0
+                && matches!(VIRTUAL_KEY(w.0 as u16), VK_RETURN | VK_SPACE)
+            {
                 continue;
             }
             if app.view.close_prompt.blocks() {
@@ -2004,7 +2520,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         ));
                         redraw = true;
                     } else if app.view.editor.is_none()
-                        && (!app.view.detail || app.view.menu.is_some())
+                        && (!app.view.detail || app.view.menu.is_some() || app.session.is_some())
                         && !app.hero.transitioning()
                     {
                         let mut tracking = TRACKMOUSEEVENT {
@@ -2023,7 +2539,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 MOUSE_LEAVE => {
-                    redraw |= app.view.hover.is_some() || app.view.menu.is_some();
+                    redraw |= app.view.hover.is_some()
+                        || app.view.menu.is_some()
+                        || app.session.is_some();
                     app.view.clear_pointer();
                 }
                 WM_TIMER if w.0 == HIDE_AFTER_LAUNCH => {
@@ -2153,7 +2671,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 SCAN => {
                     if w.0 == 1 {
-                        app.background_scan();
+                        if app.profile.live {
+                            app.background_scan();
+                        }
                     } else {
                         app.scan_finished();
                     }

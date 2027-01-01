@@ -2,7 +2,7 @@
 
 Luma is a Rust game library for Windows x64. It scans Steam and Epic Games installations, loads artwork as you scroll and tracks playtime. The interface is in English.
 
-[Download the latest release](https://github.com/eve2k/luma-launcher/releases/latest) · [Tiếng Việt](#tiếng-việt) · [Developer guide](native/README.md)
+[Download the latest release](https://github.com/yamix0/luma-launcher/releases/latest) · [Tiếng Việt](#tiếng-việt) · [Developer guide](native/README.md)
 
 ![Luma library grid](docs/screenshots/grid.png)
 
@@ -25,7 +25,7 @@ Installed copies check for stable releases at startup and every six hours. Press
 
 ## Tiếng Việt
 
-Tải bộ cài Windows x64 từ [GitHub Releases](https://github.com/eve2k/luma-launcher/releases/latest). Để nâng cấp từ Electron 0.1.6, hãy đóng Luma rồi chạy bộ cài Rust. Bộ cài dùng lại thư mục cài đặt cũ và giữ nguyên thư viện, cài đặt, ảnh và thời gian chơi trong `%APPDATA%\Luma`. Dữ liệu vẫn được giữ khi gỡ ứng dụng.
+Tải bộ cài Windows x64 từ [GitHub Releases](https://github.com/yamix0/luma-launcher/releases/latest). Để nâng cấp từ Electron 0.1.6, hãy đóng Luma rồi chạy bộ cài Rust. Bộ cài dùng lại thư mục cài đặt cũ và giữ nguyên thư viện, cài đặt, ảnh và thời gian chơi trong `%APPDATA%\Luma`. Dữ liệu vẫn được giữ khi gỡ ứng dụng.
 
 Giao diện dùng tiếng Anh. Nhấn F5 để duyệt game từ Steam, Epic Games, thư mục cục bộ, Registry và shortcut Windows. Dùng **Choose EXE** để chuyển sang mở trực tiếp và **Add selected** để xác nhận nhập các game đã chọn. Nhấn **+** để thêm game, Ctrl+F để tìm kiếm và F6 để kiểm tra bản cập nhật. Chọn game trên dải thẻ rồi nhấn Enter hoặc Space để chơi. Chọn **View all** để mở lưới, hoặc **…** để chọn ảnh bìa và ảnh nền.
 

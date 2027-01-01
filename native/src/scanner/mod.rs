@@ -110,6 +110,16 @@ pub fn deep_scan(
     stop: &AtomicBool,
     emit: impl FnMut(Progress),
 ) -> io::Result<Value> {
+    deep_scan_many(&[path.to_owned()], &[], library, cache, stop, emit)
+}
+pub fn deep_scan_many(
+    paths: &[PathBuf],
+    exclusions: &[PathBuf],
+    library: &Library,
+    cache: &Cache,
+    stop: &AtomicBool,
+    mut emit: impl FnMut(Progress),
+) -> io::Result<Value> {
     let check = || {
         if stop.load(Ordering::Relaxed) {
             Err(io::Error::from(io::ErrorKind::Interrupted))
@@ -118,8 +128,57 @@ pub fn deep_scan(
         }
     };
     check()?;
-    let root = files::deep_root(path)?;
-    let scan = detect::walk(vec![root.clone()], 250_000, cache, Some(&root), stop, emit);
+
+    let excluded = files::Exclusions::new(exclusions);
+    let mut roots = Vec::new();
+    for p in paths {
+        check()?;
+        match files::deep_root(p) {
+            Ok(root) => roots.push(root),
+            Err(e) if paths.len() == 1 => return Err(e),
+            Err(_) => {}
+        }
+    }
+    if roots.is_empty() {
+        return Err(io::Error::other("No selected folder is available."));
+    }
+    let missing = paths.len() - roots.len();
+    roots.sort_by_key(|p| p.components().count());
+    let mut visited = Vec::new();
+    let mut scan = detect::Scan {
+        unreadable: missing,
+        ..Default::default()
+    };
+    let mut folders = 0;
+    for root in roots {
+        check()?;
+        if visited
+            .iter()
+            .any(|p: &PathBuf| Path::new(&key(&root)).starts_with(key(p)))
+        {
+            continue;
+        }
+        let base = folders;
+        let part = detect::walk(
+            vec![root.clone()],
+            250_000,
+            cache,
+            Some(&root),
+            &excluded,
+            stop,
+            |mut p| {
+                p.folders += base;
+                folders = p.folders;
+                p.found += scan.groups.len();
+                p.unreadable += scan.unreadable;
+                emit(p)
+            },
+        );
+        scan.groups.extend(part.groups);
+        scan.unreadable += part.unreadable;
+        scan.truncated |= part.truncated;
+        visited.push(root);
+    }
     check()?;
     let mut report = resolve(scan, library);
     let games = report["installations"].as_array_mut().unwrap();
@@ -253,19 +312,46 @@ pub fn discover_cached(
     system: bool,
     cache: &Cache,
 ) -> Value {
+    discover_filtered(locations, library, system, cache, &[])
+}
+pub fn discover_filtered(
+    locations: &Locations,
+    library: &Library,
+    system: bool,
+    cache: &Cache,
+    excluded: &[PathBuf],
+) -> Value {
     let hints = if system {
         sources::system(cache)
     } else {
         Hints::default()
     };
-    combine_cached(locations, library, hints, cache)
+    combine_cached(
+        locations,
+        library,
+        hints,
+        cache,
+        &files::Exclusions::new(excluded),
+    )
 }
 
 #[cfg(test)]
 fn combine(locations: &Locations, library: &Library, hints: Hints) -> Value {
-    combine_cached(locations, library, hints, &Cache::default())
+    combine_cached(
+        locations,
+        library,
+        hints,
+        &Cache::default(),
+        &Default::default(),
+    )
 }
-fn combine_cached(locations: &Locations, library: &Library, hints: Hints, cache: &Cache) -> Value {
+fn combine_cached(
+    locations: &Locations,
+    library: &Library,
+    hints: Hints,
+    cache: &Cache,
+    excluded: &files::Exclusions,
+) -> Value {
     let mut roots = locations.roots.clone();
     roots.extend(hints.roots);
     let mut seen = HashSet::new();
@@ -274,7 +360,18 @@ fn combine_cached(locations: &Locations, library: &Library, hints: Hints, cache:
         .filter_map(|path| files::root(path).ok())
         .filter(|path| seen.insert(key(path)))
         .collect();
-    let mut report = preview_cached(roots, library, cache);
+    let mut report = resolve(
+        detect::walk(
+            roots,
+            50_000,
+            cache,
+            None,
+            excluded,
+            &AtomicBool::new(false),
+            |_| {},
+        ),
+        library,
+    );
     let results = report["installations"].as_array_mut().unwrap();
     let mut paths = HashMap::new();
     let mut stores_by_id = HashMap::new();
@@ -307,6 +404,9 @@ fn combine_cached(locations: &Locations, library: &Library, hints: Hints, cache:
             ("epic", "Epic Games")
         };
         let file = PathBuf::from(record["file"].as_str().unwrap());
+        if excluded.contains(&file) {
+            continue;
+        }
         let root = if steam {
             file.clone()
         } else {
@@ -379,6 +479,9 @@ fn combine_cached(locations: &Locations, library: &Library, hints: Hints, cache:
         }
     }
     for (title, target) in hints.links {
+        if excluded.contains(&target) {
+            continue;
+        }
         let Some(root) = target.parent() else {
             continue;
         };

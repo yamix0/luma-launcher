@@ -77,6 +77,7 @@ struct Queue {
 }
 
 pub struct Artwork {
+    online: Arc<std::sync::atomic::AtomicBool>,
     queue: Arc<(Mutex<Queue>, Condvar)>,
     received: mpsc::Receiver<(u64, usize, Loaded)>,
     generation: u64,
@@ -122,11 +123,18 @@ fn decode_reader<R: std::io::BufRead + std::io::Seek>(
 }
 
 impl Artwork {
+    pub fn set_online(&mut self, enabled: bool) {
+        self.online
+            .store(enabled, std::sync::atomic::Ordering::Release);
+        self.clear();
+    }
     pub fn new(directory: PathBuf, online: bool, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let (send, received) = mpsc::channel();
         let wake = Arc::new(wake);
+        let online = Arc::new(std::sync::atomic::AtomicBool::new(online));
         for _ in 0..2 {
+            let online = online.clone();
             let (queue, send, wake, cache) =
                 (queue.clone(), send.clone(), wake.clone(), directory.clone());
             thread::spawn(move || loop {
@@ -141,7 +149,7 @@ impl Artwork {
                 let job = state.jobs.pop_front().unwrap();
                 state.active.insert(job.id);
                 drop(state);
-                let pixels = job.load(&cache, online);
+                let pixels = job.load(&cache, online.load(std::sync::atomic::Ordering::Acquire));
                 if send.send((job.generation, job.id, pixels)).is_err() {
                     break;
                 }
@@ -149,6 +157,7 @@ impl Artwork {
             });
         }
         Self {
+            online,
             queue,
             received,
             generation: 0,
@@ -359,6 +368,7 @@ mod tests {
     fn stale_decode_cannot_replace_or_cancel_new_artwork() {
         let (send, received) = mpsc::channel();
         let mut art = Artwork {
+            online: Default::default(),
             queue: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
             received,
             generation: 0,

@@ -488,7 +488,15 @@ fn deep_cancel_discards_even_a_completed_walk_and_limits_are_reported() {
     f.unity("Moon", "Moon");
     let stop = AtomicBool::new(false);
     let cache = Cache::default();
-    let scan = detect::walk(vec![f.0.clone()], 2, &cache, Some(&f.0), &stop, |_| {});
+    let scan = detect::walk(
+        vec![f.0.clone()],
+        2,
+        &cache,
+        Some(&f.0),
+        &Default::default(),
+        &stop,
+        |_| {},
+    );
     assert!(scan.truncated);
     let error = deep_scan(&f.0, &Library::default(), &cache, &stop, |p| {
         if p.found > 0 {
@@ -697,4 +705,24 @@ fn waves_scans_launcher_but_keeps_game_identity_and_respects_scope() {
     let missing = preview(&f.0);
     same(&missing["record"]["file"], &watch);
     assert_eq!(missing["status"], "review");
+}
+
+#[test]
+fn scan_many_respects_nested_exclusions_without_hiding_siblings() {
+    let f = Fixture::new();
+    f.unity("A/Hidden", "Star");
+    f.unity("A/Hidden2", "Moon");
+    f.unity("B/Mars", "Mars");
+    let report = deep_scan_many(
+        &[f.0.join("B"), f.0.join("A"), f.0.join("A/Hidden2")],
+        &[f.0.join("a/HIDDEN")],
+        &Library::default(),
+        &Cache::default(),
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let games = report["installations"].as_array().unwrap();
+    assert_eq!(games.len(), 2, "{report}");
+    assert!(!report.to_string().contains("Star.exe"));
 }

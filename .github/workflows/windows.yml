@@ -25,7 +25,11 @@ jobs:
         run: |
           cargo fmt -p luma-native --check
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --release --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --release --locked -p luma-native
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --release --locked -p luma-native large_library -- --ignored
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Package and test Windows installer
         shell: pwsh
@@ -38,8 +42,26 @@ jobs:
             throw "Expected tag v$version"
           }
           $setup = Get-Item "dist/Luma-Setup-$version-x64.exe"
-          .\native\tests\upgrade.ps1 -Native $setup.FullName -Binary $binary.FullName
+          $expected = (Get-Content "$setup.sha256" -Raw).Split(' ')[0]
+          if ((Get-FileHash $setup).Hash -ne $expected) { throw 'Setup hash mismatch' }
+          .\native\tests\displays.ps1 -Binary $binary.FullName -Output "$env:RUNNER_TEMP\luma-screens"
+          $migration = @{Native=$setup.FullName; Binary=$binary.FullName}
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -or $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $old = Join-Path $env:RUNNER_TEMP 'Luma-Setup-0.1.6-x64.exe'
+            Invoke-WebRequest "https://github.com/yamix0/luma-launcher/releases/download/v0.1.6/Luma-Setup-0.1.6-x64.exe" -OutFile $old
+            if ((Get-FileHash $old).Hash -ne '7c2c1b037527b58a066a86f05f917b2075a290bb3f16830cf46e8a1f554abd2f') {
+              throw 'Unexpected Electron 0.1.6 installer'
+            }
+            $migration.Electron = $old
+          }
+          .\native\tests\upgrade.ps1 @migration
           "LUMA_SETUP=$($setup.Name)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Luma-display-checks
+          path: ${{ runner.temp }}/luma-screens/*.png
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: Luma-Windows-x64

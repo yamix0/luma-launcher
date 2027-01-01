@@ -33,6 +33,7 @@ fn accepts_only_new_stable_releases() {
     for tag in [
         "v0.1.6",
         "v0.1.7",
+        concat!("v", env!("CARGO_PKG_VERSION")),
         "v1.2.3-beta",
         "v1.2.3/../x",
         "v1.2",

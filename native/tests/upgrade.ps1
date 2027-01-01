@@ -1,13 +1,20 @@
 param(
   [string]$Electron,
+  [string]$Previous,
+  [switch]$CheckLibrary,
   [Parameter(Mandatory)][string]$Native,
   [Parameter(Mandatory)][string]$Binary,
-  [switch]$CheckRestart
+  [switch]$CheckRestart,
+  [string]$TestClient
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Previous -and $Electron) { throw 'Use one original installer per clean runner' }
+if ($TestClient -and (!$Previous -or !$CheckRestart -or !$CheckLibrary)) {
+  throw 'In-app testing requires the previous Rust installer, restart and library checks'
+}
 $profilePath = Join-Path $env:APPDATA 'Luma'
-$target = Join-Path $env:TEMP "Luma Test $([guid]::NewGuid())"
+$target = Join-Path (Get-Item -LiteralPath $env:TEMP).FullName "Luma Test $([guid]::NewGuid())"
 $exe = Join-Path $target 'Luma.exe'
 $uninstall = Join-Path $target 'Uninstall Luma.exe'
 $asar = Join-Path $target 'resources\app.asar'
@@ -35,6 +42,9 @@ function Verify([string]$stage) {
   }
   if ((Get-Content $extra -Raw) -ne 'unrelated') { throw 'Unrelated file changed' }
   Write-Output "PASS $stage - all profile hashes and external files match"
+  if ($env:GITHUB_STEP_SUMMARY) {
+    "- PASS $stage — unchanged profile and external files" | Add-Content $env:GITHUB_STEP_SUMMARY
+  }
 }
 
 function ConfirmNative {
@@ -67,7 +77,14 @@ $legacyFiles = @(
   "$target\locales\en-US.pak", "$target\locales\vi.pak", "$target\ffmpeg.dll",
   "$target\resources.pak", "$target\icudtl.dat", "$target\v8_context_snapshot.bin"
 )
-if ($Electron) {
+if ($Previous) {
+  Run-Installer $Previous "/S /D=$target"
+  $oldVersion = (Get-ItemProperty $key).DisplayVersion
+  if (!(Test-Path $exe) -or [version]$oldVersion -ge [version](Get-Item $Binary).VersionInfo.ProductVersion) {
+    throw 'Expected a clean install of an earlier Rust release'
+  }
+  Write-Output "PASS clean Rust install $oldVersion"
+} elseif ($Electron) {
   Run-Installer $Electron "/S /D=$target"
   if (!(Test-Path $asar) -or (Get-ItemProperty $key).DisplayVersion -ne '0.1.6') {
     throw 'Expected an Electron 0.1.6 installation'
@@ -100,7 +117,7 @@ $cover = Join-Path $art 'cover.png'
 Copy-Item $cover "$art\hero.png"
 Copy-Item $cover "$art\logo.png"
 $game = @{
-  id='game-1'; title='Demo'; file=$gameFile; favorite=$true; playMs=12345678; lastPlayed=1740000000000
+  id='game-1'; title='Trò chơi thử'; file=$gameFile; favorite=$true; playMs=12345678; lastPlayed=1740000000000
   cover=([uri]$cover).AbsoluteUri; hero=([uri]"$art\hero.png").AbsoluteUri; logo=([uri]"$art\logo.png").AbsoluteUri
   extra=@{source='legacy'}
 }
@@ -108,6 +125,7 @@ $hidden = @{id='game-2'; title='Hidden'; file=$gameFile; hidden=$true; playMs=98
 $settings = @{
   language='vi'; auto=$false; liveDiscovery=$false; welcome=$false; sound=$true; motion=$false
   closeMode='exit'; roots=@('D:\Games'); ignored=@('c:\games\old.exe')
+  excludedFolders=@('D:\Games\Skip'); unknown=@{keep=$true}
 }
 $utf8 = New-Object Text.UTF8Encoding($false)
 [IO.File]::WriteAllText("$profilePath\games.json", (ConvertTo-Json -InputObject @($game, $hidden) -Depth 5), $utf8)
@@ -116,28 +134,78 @@ $updates = Join-Path $profilePath 'updates'
 New-Item -ItemType Directory -Path $updates | Out-Null
 [IO.File]::WriteAllText("$updates\keep.txt", 'unrelated')
 $baseline = Snapshot
+if ($CheckLibrary) { Write-Output "Baseline SHA-256 hashes of the synthetic profile$([Environment]::NewLine)$baseline" }
 $flags = '/S --updated'
 $setup = $Native
 if ($CheckRestart) {
   $flags += ' --force-run'
   $setup = Join-Path $updates 'Luma-Setup.exe'
-  Copy-Item $Native $setup
+  if (!$TestClient) { Copy-Item $Native $setup }
 }
-Run-Installer $setup $flags
+if ($TestClient) {
+  if ($oldVersion -ne '0.1.7' -or (Get-Item $TestClient).VersionInfo.ProductVersion -ne $oldVersion) {
+    throw 'Expected a 0.1.7 test-channel client'
+  }
+  # The standard client only supports stable releases. Keep its NSIS registration.
+  Copy-Item -LiteralPath $TestClient -Destination $exe -Force
+  & "$PSScriptRoot/in-app-update.ps1" -Exe $exe -Setup $setup -ExpectedHash (Get-FileHash $Native).Hash
+} else {
+  Run-Installer $setup $flags
+}
 if ($CheckRestart) {
-  $deadline = (Get-Date).AddSeconds(20)
+  Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class RestartWindow {
+  [DllImport("user32.dll")] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, int msg, int wp, int lp);
+  public static IntPtr Find(int id) {
+    IntPtr hwnd = IntPtr.Zero;
+    while ((hwnd=FindWindowEx(IntPtr.Zero,hwnd,"LumaNativeLibrary",null))!=IntPtr.Zero) {
+      uint pid;
+      GetWindowThreadProcessId(hwnd,out pid);
+      if(pid==id && IsWindowVisible(hwnd)) return hwnd;
+    }
+    return IntPtr.Zero;
+  }
+}
+'@
+  $deadline = (Get-Date).AddSeconds(40)
   do {
     Start-Sleep -Milliseconds 250
     $app = Get-Process Luma -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
-  } until (($app.MainWindowHandle -and !(Test-Path $setup)) -or (Get-Date) -gt $deadline)
+    $hwnd = if (@($app).Count -eq 1) { [RestartWindow]::Find($app.Id) } else { [IntPtr]::Zero }
+  } until (($hwnd -ne [IntPtr]::Zero -and !(Test-Path $setup)) -or (Get-Date) -gt $deadline)
   if (Test-Path $setup) { throw 'Cached installer remains after restart' }
-  if (!$app.MainWindowHandle -or !$app.CloseMainWindow() -or !$app.WaitForExit(20000)) {
+  if ($hwnd -eq [IntPtr]::Zero) { throw 'Expected one restarted Luma library window' }
+  if ($TestClient) {
+    $command = (Get-CimInstance Win32_Process -Filter "ProcessId=$($app.Id)").CommandLine
+    if ($command -notmatch '(?:^|\s)--updated(?:\s|$)') { throw 'Missing --updated on restarted process' }
+    Write-Output "PASS restarted PID $($app.Id) with --updated"
+  }
+  # Get-Process attaches by PID. Retain the process handle before the window exits.
+  $handle = $app.Handle
+  Start-Sleep -Seconds 2
+  if (!$handle -or [RestartWindow]::Find($app.Id) -ne $hwnd -or
+      ![RestartWindow]::PostMessage($hwnd,16,0,0) -or !$app.WaitForExit(20000)) {
     throw 'Native restart or close failed'
   }
-  Write-Output 'PASS automatic restart, cached setup cleanup and close'
+  if ($app.ExitCode -ne 0) { throw "Restarted app exited with code $($app.ExitCode)" }
+  Verify 'automatic restart, cached setup cleanup and clean exit'
 }
 ConfirmNative
-Verify 'Electron to Rust'
+if ($Previous) { Verify "Rust $oldVersion to Rust $((Get-ItemProperty $key).DisplayVersion)" }
+else { Verify 'Electron to Rust' }
+if ($CheckLibrary) {
+  $preview = "$target.png"
+  Run-Installer $exe "--detail game-1 --snapshot ""$preview"""
+  if (!(Test-Path $preview) -or (Get-Item $preview).Length -lt 1024) {
+    throw 'The installed launcher could not render the migrated game'
+  }
+  Verify 'first read of the installed library and artwork'
+}
 $lock = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
 try {
   $blocked = Start-Process $Native -ArgumentList '/S --updated' -PassThru -Wait -WindowStyle Hidden

@@ -25,9 +25,10 @@ const WAIT: u8 = 0;
 const SENT: u8 = 1;
 const MANUAL: u8 = 2;
 const STOP: u8 = 3;
-const TIMEOUT: Duration = Duration::from_secs(18);
+const TIMEOUT: Duration = Duration::from_secs(30);
 const SILVER_ID:&str="QApplication.SilverPlaceLauncher.content_frame_.window_content_frame.HeSDKLaunchContentWidget.HeSDKLaunchContentWidget_m_gameControllerFrame.m_gameControllerWidget.m_btnsFrame.m_statusBtn";
 const MAIN: &str = "launcher-button launcher-button-normal main-action-button";
+const PROCESSING: &str = "launcher-button launcher-button-disabled main-action-button";
 const SELECTED: &str = "launcher-sidebar-game-item is-idle is-selected";
 
 pub struct Attempt(Arc<AtomicU8>);
@@ -56,11 +57,24 @@ impl Attempt {
                     let Ok(hwnd) = (unsafe { FindWindowW(None, &title) }) else {
                         continue;
                     };
+                    // Qt can register its titled window before it is shown. Wait
+                    // for the real launcher, without pressing anything behind another app.
+                    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                        continue;
+                    }
                     if !foreground(hwnd) {
                         if started.elapsed() < Duration::from_secs(1) {
                             continue;
                         }
-                        activate_from_luma(hwnd, game, &launcher, &state)?;
+                        if activate_from_luma(hwnd, game, &launcher, &state).is_none() {
+                            // Do not retry across a dialog or a minimized window.
+                            if unsafe {
+                                GetLastActivePopup(hwnd) != hwnd || IsIconic(hwnd).as_bool()
+                            } {
+                                return None;
+                            }
+                            continue;
+                        }
                     }
                     let mut previous = None;
                     loop {
@@ -333,6 +347,7 @@ fn launcher_process(game: PublisherGame, launcher: &Path, process: &Path) -> boo
 
 #[derive(Default)]
 struct Controls {
+    loading: bool,
     selected: Option<i32>,
     button: Option<i32>,
     label: Option<i32>,
@@ -399,8 +414,22 @@ impl Controls {
                     return None;
                 }
             }
+            // Kuro reports IsEnabled even while its web button is disabled.
+            // Accept only this known intermediate state and inspect the rest of
+            // the tree for update indicators before deciding to wait.
+            Waves
+                if class == PROCESSING
+                    && matches!(name.as_str(), "Processing..." | "Processing…")
+                    && *kind == UIA_ButtonControlTypeId =>
+            {
+                if self.loading || self.button.is_some() {
+                    return None;
+                }
+                self.loading = true;
+            }
             Waves if class.contains("main-action-button") || name == "Start" => {
-                if class != MAIN
+                if self.loading
+                    || class != MAIN
                     || name != "Start"
                     || !enabled
                     || *kind != UIA_ButtonControlTypeId
@@ -421,14 +450,14 @@ impl Controls {
                 }
             }
             Silver if name == "Start Game" || id.ends_with(".m_toPauseContentMainTextLabel") => {
-                if name != "Start Game"
-                    || id.strip_prefix(SILVER_ID) != Some(".m_toPauseContentMainTextLabel")
+                if id.strip_prefix(SILVER_ID) != Some(".m_toPauseContentMainTextLabel")
                     || *kind != UIA_TextControlTypeId
-                    || !enabled
+                    || !(name.is_empty() || (name == "Start Game" && *enabled))
                     || self.label.replace(index).is_some()
                 {
                     return None;
                 }
+                self.loading = name.is_empty();
             }
             _ => (),
         }
@@ -512,6 +541,9 @@ fn probe(
                     enabled: el.CachedIsEnabled().ok()?.as_bool(),
                 },
             )?;
+        }
+        if controls.loading || (game == Silver && controls.label.is_none()) {
+            return Some(None);
         }
         let Some(index) = controls.button else {
             return Some(None);
@@ -634,6 +666,35 @@ mod tests {
                     )
                     .is_none());
             }
+        }
+    }
+    #[test]
+    fn processing_is_not_ready_and_an_update_still_aborts() {
+        let mut c = Controls::default();
+        c.inspect(Waves, 0, &button("Processing...", PROCESSING))
+            .unwrap();
+        assert!(c.loading && c.button.is_none());
+        assert!(c.inspect(Waves, 1, &button("Update", "")).is_none());
+        assert!(c.inspect(Waves, 2, &button("Start", MAIN)).is_none());
+        assert!(Controls::default()
+            .inspect(Waves, 0, &button("Unknown", PROCESSING))
+            .is_none());
+    }
+    #[test]
+    fn silver_empty_label_cannot_start_or_mask_an_update() {
+        let status = |name: &str| Node {
+            kind: UIA_TextControlTypeId,
+            id: format!("{SILVER_ID}.m_toPauseContentMainTextLabel"),
+            ..button(name, "")
+        };
+        let mut c = Controls::default();
+        c.inspect(Silver, 0, &status("")).unwrap();
+        assert!(c.loading);
+        assert!(c.inspect(Silver, 1, &status("Start Game")).is_none());
+        for text in ["Updating", "Download", "Check files", "Unknown"] {
+            assert!(Controls::default()
+                .inspect(Silver, 0, &status(text))
+                .is_none());
         }
     }
     #[test]

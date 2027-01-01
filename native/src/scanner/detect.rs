@@ -360,7 +360,15 @@ pub fn scan(roots: Vec<PathBuf>, limit: usize) -> Scan {
     scan_cached(roots, limit, &crate::Cache::default())
 }
 pub fn scan_cached(roots: Vec<PathBuf>, limit: usize, cache: &crate::Cache) -> Scan {
-    walk(roots, limit, cache, None, &AtomicBool::new(false), |_| {})
+    walk(
+        roots,
+        limit,
+        cache,
+        None,
+        &Default::default(),
+        &AtomicBool::new(false),
+        |_| {},
+    )
 }
 
 #[derive(Clone, Default, Debug)]
@@ -447,6 +455,7 @@ pub fn walk(
     limit: usize,
     cache: &crate::Cache,
     scope: Option<&Path>,
+    excluded: &super::files::Exclusions,
     stop: &AtomicBool,
     mut emit: impl FnMut(Progress),
 ) -> Scan {
@@ -460,6 +469,9 @@ pub fn walk(
     while let Some(dir) = pending.pop() {
         if stop.load(Ordering::Relaxed) {
             break;
+        }
+        if excluded.contains(&dir) {
+            continue;
         }
         if scope.is_none() && !seen.insert(key(&dir)) {
             continue;

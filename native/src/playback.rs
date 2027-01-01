@@ -5,7 +5,9 @@ use crate::{
 };
 use std::{
     fs,
+    os::windows::io::{AsRawHandle, BorrowedHandle},
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use windows::{
@@ -22,6 +24,36 @@ use windows::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Process(HANDLE);
+impl Process {
+    // Wait on the exact process, even if Windows reuses its PID before the UI wakes.
+    fn watch_exit(&self) -> Option<Arc<OnceLock<Instant>>> {
+        // SAFETY: Process owns this handle for the duration of the duplication.
+        let handle = unsafe { BorrowedHandle::borrow_raw(self.0 .0) }
+            .try_clone_to_owned()
+            .ok()?;
+        let marker = Arc::new(OnceLock::new());
+        let weak = Arc::downgrade(&marker);
+        std::thread::Builder::new()
+            .name("luma-game-exit".into())
+            .spawn(move || {
+                while weak.strong_count() != 0 {
+                    match unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 5000) } {
+                        WAIT_TIMEOUT => continue,
+                        WAIT_OBJECT_0 => {
+                            if let Some(end) = weak.upgrade() {
+                                let _ = end.set(Instant::now());
+                            }
+                            return;
+                        }
+                        _ => return,
+                    }
+                }
+            })
+            .ok()?;
+        Some(marker)
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         unsafe {
@@ -56,6 +88,10 @@ fn normal_path(file: &Path) -> String {
 }
 
 fn find_process(target: &Path) -> Result<Option<Process>> {
+    matching_process(target, false)
+}
+fn matching_process(target: &Path, unique: bool) -> Result<Option<Process>> {
+    let mut found = None;
     let name = target
         .file_name()
         .ok_or("Invalid game path")?
@@ -91,22 +127,38 @@ fn find_process(target: &Path) -> Result<Option<Process>> {
                     let process = Process(handle);
                     let mut buf = vec![0u16; 32768];
                     let mut n = buf.len() as u32;
-                    if QueryFullProcessImageNameW(
+                    let read = QueryFullProcessImageNameW(
                         handle,
                         PROCESS_NAME_WIN32,
                         PWSTR(buf.as_mut_ptr()),
                         &mut n,
                     )
-                    .is_ok()
+                    .is_ok();
+                    if !read && unique {
+                        return Err("Cannot verify every matching process.".into());
+                    }
+                    if read
                         && normal_path(Path::new(&String::from_utf16_lossy(&buf[..n as usize])))
                             == path
                     {
-                        return Ok(Some(process));
+                        if !unique {
+                            return Ok(Some(process));
+                        }
+                        if found.replace(process).is_some() {
+                            return Err(
+                                "Multiple game instances detected. Exit from the game.".into()
+                            );
+                        }
                     }
+                } else if unique {
+                    return Err("Cannot verify game process. Exit from the game.".into());
                 }
             }
-            if Process32NextW(snapshot.0, &mut entry).is_err() {
-                return Ok(None);
+            if let Err(e) = Process32NextW(snapshot.0, &mut entry) {
+                if unique && e.code() != ERROR_NO_MORE_FILES.to_hresult() {
+                    return Err(e.into());
+                }
+                return Ok(found);
             }
         }
     }
@@ -219,6 +271,63 @@ fn close_candidate(game: &Game, plan: &LaunchPlan) -> Option<luma_native::launch
     .then_some(publisher)
 }
 
+fn check_tracking(watch: &Path, launcher: Option<&Path>) -> Result<()> {
+    let name = watch
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if !watch.is_absolute() || !name.ends_with(".exe") || !watch.is_file() {
+        return Err("Game executable not found. Check Launch settings > Track executable.".into());
+    }
+    if matches!(
+        name.as_str(),
+        "launcher.exe"
+            | "launcher_main.exe"
+            | "silverpalacelauncherglobal.exe"
+            | "steam.exe"
+            | "epicgameslauncher.exe"
+            | "hoyoplay.exe"
+            | "updater.exe"
+            | "uninstall.exe"
+    ) {
+        return Err("Select the game executable for tracking, not a launcher or utility.".into());
+    }
+    if let Some(path) = launcher {
+        let target = executable(path)?;
+        if !target.is_absolute() || !target.is_file() {
+            return Err("Launcher not found. Choose another launcher.".into());
+        }
+        let same_file = luma_native::files::existing_id(&target)
+            .zip(luma_native::files::existing_id(watch))
+            .is_some_and(|(a, b)| a == b);
+        if same_file || normal_path(&target) == normal_path(watch) {
+            return Err("The launcher and tracked game must be different executables.".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_selection(game: &Game, action: &profile::Management) -> Result<()> {
+    let mut candidate = game.clone();
+    match action {
+        profile::Management::Launcher(p) => {
+            candidate.direct = false;
+            candidate.launcher = Some(p.clone());
+        }
+        profile::Management::Watch(p) => candidate.watch = Some(p.clone()),
+        _ => return Ok(()),
+    }
+    if let Some(plan) = publisher_plan(&candidate) {
+        return check_tracking(&plan.watch, Some(&plan.target));
+    }
+    let watch = executable(candidate.watch.as_deref().unwrap_or(&candidate.file))?;
+    check_tracking(
+        &watch,
+        candidate.launcher.as_deref().filter(|_| !candidate.direct),
+    )
+}
+
 fn launch(game: &Game, close: &mut Option<Launcher>) -> Result<Tracking> {
     let route = game.launch_route();
     if route == LaunchRoute::Ask {
@@ -269,19 +378,11 @@ fn launch(game: &Game, close: &mut Option<Launcher>) -> Result<Tracking> {
             .or(automatic.as_ref())
             .unwrap_or(target);
     }
-    if !watched.is_absolute()
-        || !watched
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
-    {
-        return Err("Choose a valid game executable.".into());
-    }
+    let separate = publisher.is_some() || route == LaunchRoute::Custom || automatic.is_some();
+    check_tracking(&watched, separate.then_some(target))?;
     let mut tracking = Tracking::File(watched, None);
     if tracking.running()? {
         return Ok(tracking);
-    }
-    if publisher.is_some() && (!target.is_absolute() || !target.is_file()) {
-        return Err("Launcher not found. Use More > Launch settings > Choose launcher.".into());
     }
     if let Some(id) = &game.epic {
         if id.is_empty()
@@ -322,30 +423,39 @@ fn launch(game: &Game, close: &mut Option<Launcher>) -> Result<Tracking> {
 #[derive(Default)]
 struct Evidence {
     pid: u32,
+    window: Option<isize>,
     visible_since: Option<Instant>,
+    missing_since: Option<Instant>,
     confirmed: bool,
 }
 impl Evidence {
-    fn observe(&mut self, pid: u32, visible: bool, now: Instant) {
-        if self.pid != pid || !visible {
+    fn observe(&mut self, pid: u32, window: Option<isize>, now: Instant) {
+        self.missing_since = None;
+        if self.pid != pid || self.window != window {
             self.visible_since = None;
             self.pid = pid;
+            self.window = window;
         }
-        if visible
+        if window.is_some()
             && pid != 0
             && now.duration_since(*self.visible_since.get_or_insert(now)) >= Duration::from_secs(15)
         {
             self.confirmed = true;
         }
     }
+    // A bootstrap can hand off to another instance of the same game EXE.
+    fn disappeared(&mut self, now: Instant) -> bool {
+        self.visible_since = None;
+        now.duration_since(*self.missing_since.get_or_insert(now)) >= Duration::from_secs(3)
+    }
 }
 
-fn game_window(pid: u32) -> bool {
+fn game_window(pid: u32) -> Option<isize> {
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows::Win32::UI::WindowsAndMessaging::*;
     struct Check {
         pid: u32,
-        visible: bool,
+        window: Option<isize>,
         dialog: bool,
     }
     unsafe extern "system" fn visit(hwnd: HWND, l: LPARAM) -> windows::core::BOOL {
@@ -356,15 +466,19 @@ fn game_window(pid: u32) -> bool {
             if owner == check.pid && IsWindowVisible(hwnd).as_bool() {
                 let mut class = [0u16; 128];
                 let len = GetClassNameW(hwnd, &mut class) as usize;
-                if String::from_utf16_lossy(&class[..len]) == "#32770" {
+                let class = String::from_utf16_lossy(&class[..len]).to_ascii_lowercase();
+                if class == "#32770" || class.contains("crashreport") {
                     check.dialog = true;
                 } else if len > 0
+                    && !class.contains("splash")
+                    && !IsIconic(hwnd).as_bool()
                     && IsWindowEnabled(hwnd).as_bool()
                     && GetLastActivePopup(hwnd) == hwnd
                 {
                     let mut r = RECT::default();
-                    check.visible |=
-                        GetClientRect(hwnd, &mut r).is_ok() && r.right >= 320 && r.bottom >= 180;
+                    if GetClientRect(hwnd, &mut r).is_ok() && r.right >= 320 && r.bottom >= 180 {
+                        check.window.get_or_insert(hwnd.0 as isize);
+                    }
                 }
             }
             true.into()
@@ -372,17 +486,91 @@ fn game_window(pid: u32) -> bool {
     }
     let mut check = Check {
         pid,
-        visible: false,
+        window: None,
         dialog: false,
     };
     unsafe {
-        EnumWindows(Some(visit), LPARAM(&mut check as *mut Check as isize)).is_ok()
-            && check.visible
-            && !check.dialog
+        EnumWindows(Some(visit), LPARAM(&mut check as *mut Check as isize)).ok()?;
+        check.window.filter(|_| !check.dialog)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StopState {
+    #[default]
+    Unavailable,
+    Ready,
+    Closing,
+    CanForce,
+    Quitting,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub pid: u32,
+    born: u64,
+}
+impl Identity {
+    fn read(process: &Process) -> Option<Self> {
+        unsafe {
+            if WaitForSingleObject(process.0, 0) != WAIT_TIMEOUT {
+                return None;
+            }
+            let pid = GetProcessId(process.0);
+            if pid == 0 || pid == std::process::id() {
+                return None;
+            }
+            let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+            GetProcessTimes(process.0, &mut start, &mut end, &mut kernel, &mut user).ok()?;
+            let born = ((start.dwHighDateTime as u64) << 32) | start.dwLowDateTime as u64;
+            Some(Self { pid, born })
+        }
+    }
+}
+
+struct Control {
+    identity: Identity,
+    window: isize,
+    file: luma_native::files::FileId,
+    requested: Option<Instant>,
+    quitting: bool,
+}
+impl Control {
+    fn capture(process: &Process, path: &Path, window: isize, launched_at: u64) -> Option<Self> {
+        let identity = Identity::read(process)?;
+        if identity.born < launched_at || window == 0 {
+            return None;
+        }
+        let path = normal_path(path);
+        if let Some(dir) = std::env::var_os("SystemRoot") {
+            if Path::new(&path).starts_with(normal_path(Path::new(&dir))) {
+                return None;
+            }
+        }
+        Some(Self {
+            identity,
+            window,
+            file: luma_native::files::existing_id(Path::new(&path))?,
+            requested: None,
+            quitting: false,
+        })
+    }
+    fn state(&self, now: Instant) -> StopState {
+        match self.requested {
+            _ if self.quitting => StopState::Quitting,
+            None => StopState::Ready,
+            Some(at) if now.saturating_duration_since(at) >= Duration::from_secs(6) => {
+                StopState::CanForce
+            }
+            Some(_) => StopState::Closing,
+        }
     }
 }
 
 pub struct Session {
+    expected_file: Option<luma_native::files::FileId>,
+    control: Option<Control>,
+    launched_at: u64,
     trial: Option<Trial>,
     evidence: Evidence,
     local: bool,
@@ -393,12 +581,105 @@ pub struct Session {
     close: Option<Launcher>,
     requested: Instant,
     started: Option<(u64, Instant)>,
+    exit_at: Option<Arc<OnceLock<Instant>>>,
     saved: u64,
     stopped: Option<u64>,
     pending: Option<u64>,
 }
 
+fn controllable_path(game: &Game, path: &Path) -> bool {
+    let Ok(client) = executable(&game.file) else {
+        return false;
+    };
+    let client = PathBuf::from(normal_path(&client));
+    let watch = PathBuf::from(normal_path(path));
+    if watch == client {
+        return true;
+    }
+    if let Some((publisher, root)) = game.publisher_game() {
+        return normal_path(&root.join(publisher.shipping())) == watch.to_string_lossy();
+    }
+    client
+        .parent()
+        .is_some_and(|root| root.parent().is_some() && watch.starts_with(root))
+}
+
 impl Session {
+    pub fn stop_state(&self) -> StopState {
+        if self.stopped.is_some() {
+            return StopState::Unavailable;
+        }
+        self.control
+            .as_ref()
+            .map_or(StopState::Unavailable, |c| c.state(Instant::now()))
+    }
+    fn verified(&self) -> Result<&Control> {
+        let invalid = "Could not verify this game instance. Exit from the game.";
+        let control = self.control.as_ref().ok_or(invalid)?;
+        let Tracking::File(path, Some(original)) = &self.tracking else {
+            return Err(invalid.into());
+        };
+        if self.stopped.is_some()
+            || Identity::read(original) != Some(control.identity)
+            || luma_native::files::existing_id(path) != Some(control.file)
+            || matching_process(path, true)?
+                .as_ref()
+                .and_then(Identity::read)
+                != Some(control.identity)
+        {
+            return Err(invalid.into());
+        }
+        Ok(control)
+    }
+    pub fn request_stop(&mut self) -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        if self.stop_state() != StopState::Ready {
+            return Err("Stop unavailable.".into());
+        }
+        let c = self.verified()?;
+        let hwnd = HWND(c.window as *mut _);
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != c.identity.pid
+                || !IsWindowVisible(hwnd).as_bool()
+                || GetLastActivePopup(hwnd) != hwnd
+            {
+                return Err("Check the game window for a dialog, then try again.".into());
+            }
+            PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))?;
+        }
+        if let Some(c) = self.control.as_mut() {
+            c.requested = Some(Instant::now());
+        }
+        Ok(())
+    }
+    pub fn force_candidate(&self) -> Result<Identity> {
+        if self.stop_state() != StopState::CanForce {
+            return Err("Wait for the game to close.".into());
+        }
+        Ok(self.verified()?.identity)
+    }
+    pub fn force_quit(&mut self, confirmed: Identity) -> Result<()> {
+        if self.force_candidate()? != confirmed {
+            return Err("The game instance changed.".into());
+        }
+        unsafe {
+            let handle = Process(OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                confirmed.pid,
+            )?);
+            if Identity::read(&handle) != Some(confirmed) {
+                return Err("The game instance changed.".into());
+            }
+            TerminateProcess(handle.0, 1)?;
+        }
+        if let Some(c) = self.control.as_mut() {
+            c.quitting = true;
+        }
+        Ok(())
+    }
     pub fn start(id: usize, game: &Game) -> Result<Self> {
         let mut attempt = game.clone();
         if let Some(choice) = &game.trial {
@@ -411,7 +692,20 @@ impl Session {
         let game = &attempt;
         Launcher::cancel_pending();
         let mut close = None;
+        let launched_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos() as u64
+            / 100
+            + 116444736000000000;
         let tracking = launch(game, &mut close)?;
+        // A previously running game can be timed but is never a stop target.
+        // Keep arbitrary custom watch paths outside this installation read-only.
+        let expected_file = match &tracking {
+            Tracking::File(path, None) if controllable_path(game, path) => {
+                luma_native::files::existing_id(path)
+            }
+            _ => None,
+        };
         let local = matches!(
             game.launch_route(),
             LaunchRoute::Direct | LaunchRoute::Custom
@@ -438,6 +732,9 @@ impl Session {
             ))
         })();
         Ok(Self {
+            expected_file,
+            launched_at,
+            control: None,
             trial: game.trial.clone().filter(|_| local),
             evidence: Evidence::default(),
             local,
@@ -449,6 +746,7 @@ impl Session {
             close,
             requested: Instant::now(),
             started: None,
+            exit_at: None,
             saved: 0,
             stopped: None,
             pending: None,
@@ -456,6 +754,9 @@ impl Session {
     }
 
     pub fn launch_hint(&self) -> Option<&'static str> {
+        if self.evidence.pid != 0 && !self.playing() {
+            return Some("Waiting for game confirmation…");
+        }
         self.auto.as_ref().map(|a| a.status())
     }
 
@@ -469,21 +770,24 @@ impl Session {
         }))
     }
     pub fn offer_retry(&self) -> bool {
-        self.local
-            && !self.evidence.confirmed
-            && self
-                .stopped
-                .is_some_and(|ms| ms < 30000 || self.trial.is_some())
+        self.local && !self.playing() && self.stopped.is_some()
     }
 
     pub fn playing(&self) -> bool {
         self.started.is_some()
     }
 
-    fn elapsed(&self) -> u64 {
+    pub fn elapsed(&self) -> u64 {
         self.stopped.unwrap_or_else(|| {
-            self.started
-                .map_or(0, |(_, t)| t.elapsed().as_millis() as u64)
+            self.started.map_or(0, |(_, t)| {
+                self.exit_at
+                    .as_ref()
+                    .and_then(|end| end.get())
+                    .copied()
+                    .unwrap_or_else(Instant::now)
+                    .saturating_duration_since(t)
+                    .as_millis() as u64
+            })
         })
     }
 
@@ -491,35 +795,79 @@ impl Session {
         self.elapsed().saturating_sub(self.saved)
     }
 
+    pub fn confirming_window(&self) -> bool {
+        self.stopped.is_none()
+            && !self.playing()
+            && matches!(self.tracking, Tracking::File(_, Some(_)))
+    }
     pub fn tick(&mut self) -> Result<()> {
         if self.stopped.is_some() {
             return Ok(());
         }
-        if self.tracking.running()? {
-            if self.local && !self.evidence.confirmed {
-                if let Tracking::File(_, Some(process)) = &self.tracking {
-                    let pid = unsafe { GetProcessId(process.0) };
-                    self.evidence.observe(pid, game_window(pid), Instant::now());
+        // Once confirmed, never attach to a different process on PID/EXE reuse.
+        let running = match &self.tracking {
+            Tracking::File(_, Some(process)) if self.playing() => {
+                match unsafe { WaitForSingleObject(process.0, 0) } {
+                    WAIT_TIMEOUT => true,
+                    WAIT_OBJECT_0 => false,
+                    _ => return Err("Cannot verify the running game.".into()),
                 }
             }
+            _ => self.tracking.running()?,
+        };
+        if running {
             self.auto = None;
-            self.started
-                .get_or_insert_with(|| (profile::now(), Instant::now()));
+            if !self.playing() {
+                let now = Instant::now();
+                match &self.tracking {
+                    Tracking::File(_, Some(process)) => {
+                        let pid = unsafe { GetProcessId(process.0) };
+                        self.evidence.observe(pid, game_window(pid), now);
+                    }
+                    // Steam provides an app-specific Running flag rather than a window PID.
+                    Tracking::Steam(_) => self.evidence.observe(1, Some(0), now),
+                    Tracking::File(_, None) => return Err("Game process unavailable.".into()),
+                }
+                self.confirm_start(now);
+            }
         } else if self.playing() {
+            self.stop();
             if let (Some(launcher), Tracking::File(watch, _)) = (self.close.take(), &self.tracking)
             {
                 launcher.after_exit(watch.clone());
             }
-            self.stop();
+        } else if self.evidence.pid != 0 {
+            if self.evidence.disappeared(Instant::now()) {
+                self.stop();
+            }
         } else if self.local
             && self.direct_watch
-            && self.requested.elapsed() > Duration::from_secs(15)
+            && self.requested.elapsed() > Duration::from_secs(45)
         {
             self.stop();
         } else if self.requested.elapsed() > Duration::from_secs(900) {
             return Err("The game process was not detected.".into());
         }
         Ok(())
+    }
+
+    fn confirm_start(&mut self, now: Instant) {
+        if self.evidence.confirmed && self.started.is_none() {
+            if let Some(start) = self.evidence.visible_since {
+                let verified_ms = now.duration_since(start).as_millis() as u64;
+                self.started = Some((profile::now().saturating_sub(verified_ms), start));
+                if let (Tracking::File(path, Some(process)), Some(window)) =
+                    (&self.tracking, self.evidence.window)
+                {
+                    self.exit_at = process.watch_exit();
+                    self.control = Control::capture(process, path, window, self.launched_at)
+                        .filter(|c| {
+                            Some(c.file) == self.expected_file
+                                && c.identity.pid == self.evidence.pid
+                        });
+                }
+            }
+        }
     }
 
     pub fn stop(&mut self) {
@@ -565,10 +913,14 @@ mod tests {
             (44, 2, true),
             (58, 2, true),
         ] {
-            e.observe(pid, visible, start + Duration::from_secs(seconds));
+            e.observe(
+                pid,
+                visible.then_some(42),
+                start + Duration::from_secs(seconds),
+            );
             assert!(!e.confirmed);
         }
-        e.observe(2, true, start + Duration::from_secs(59));
+        e.observe(2, Some(42), start + Duration::from_secs(59));
         assert!(e.confirmed);
     }
 
@@ -667,8 +1019,23 @@ mod tests {
         assert!(count >= 2);
     }
     #[test]
-    fn failed_final_write_retries_only_the_frozen_interval() {
-        let mut session = Session {
+    fn process_exit_removes_delayed_tick_without_recounting_checkpoint() {
+        let mut session = pending_session();
+        let start = Instant::now() - Duration::from_secs(80);
+        session.started = Some((100, start));
+        session.saved = 60518;
+        session.exit_at = Some(Arc::new(OnceLock::from(
+            start + Duration::from_millis(73236),
+        )));
+        assert_eq!(session.elapsed(), 73236);
+        session.stop();
+        assert_eq!(session.unsaved(), 12718);
+    }
+    fn pending_session() -> Session {
+        Session {
+            expected_file: None,
+            launched_at: 0,
+            control: None,
             trial: None,
             evidence: Evidence::default(),
             local: false,
@@ -678,11 +1045,145 @@ mod tests {
             auto: None,
             close: None,
             requested: Instant::now(),
-            started: Some((100, Instant::now() - Duration::from_secs(61))),
+            started: None,
+            exit_at: None,
             saved: 0,
             stopped: None,
             pending: None,
+        }
+    }
+
+    #[test]
+    fn unrelated_watch_and_preexisting_processes_cannot_be_stopped() {
+        let game = fixture(r"D:\Games\Example\game.exe");
+        assert!(!controllable_path(
+            &game,
+            Path::new(r"D:\Games\Other\game.exe")
+        ));
+        assert!(controllable_path(
+            &game,
+            Path::new(r"D:\Games\Example\Bin\client.exe")
+        ));
+        let mut s = pending_session();
+        s.started = Some((1, Instant::now()));
+        assert_eq!(s.stop_state(), StopState::Unavailable);
+        assert!(s.request_stop().is_err());
+        assert!(s.force_candidate().is_err());
+    }
+    #[test]
+    fn force_is_locked_until_grace_expires_and_is_bound_to_process_birth() {
+        let now = Instant::now();
+        let id = Identity { pid: 10, born: 15 };
+        assert_ne!(id, Identity { pid: 10, born: 16 });
+        let mut control = Control {
+            identity: id,
+            window: 1,
+            file: luma_native::files::existing_id(&std::env::current_exe().unwrap()).unwrap(),
+            requested: None,
+            quitting: false,
         };
+        assert_eq!(control.state(now), StopState::Ready);
+        control.requested = Some(now);
+        assert_eq!(
+            control.state(now + Duration::from_secs(5)),
+            StopState::Closing
+        );
+        assert_eq!(
+            control.state(now + Duration::from_secs(6)),
+            StopState::CanForce
+        );
+        control.quitting = true;
+        assert_eq!(
+            control.state(now + Duration::from_secs(10)),
+            StopState::Quitting
+        );
+    }
+    #[test]
+    fn failed_trial_and_dialog_never_commit_playtime_or_choice() {
+        let mut s = pending_session();
+        s.local = true;
+        s.trial = Some(Trial::Direct);
+        let now = Instant::now();
+        for (secs, window) in [(0, Some(5)), (14, None), (75, None)] {
+            let t = now + Duration::from_secs(secs);
+            s.evidence.observe(9, window, t);
+            s.confirm_start(t);
+            assert!(!s.playing());
+            assert!(s.checkpoint().is_none());
+        }
+        s.stop();
+        assert!(s.offer_retry() && s.finished());
+        assert!(s.confirmed_choice().is_none() && s.checkpoint().is_none());
+        assert_eq!(s.unsaved(), 0);
+    }
+
+    #[test]
+    fn handoff_discards_splash_and_credits_only_the_final_window() {
+        let mut s = pending_session();
+        let start = Instant::now() - Duration::from_secs(50);
+        s.evidence.observe(10, Some(5), start);
+        assert!(!s.evidence.disappeared(start + Duration::from_secs(10)));
+        s.evidence
+            .observe(11, Some(6), start + Duration::from_secs(12));
+        let game = start + Duration::from_secs(25);
+        s.evidence.observe(11, Some(7), game);
+        s.evidence
+            .observe(11, Some(7), game + Duration::from_secs(14));
+        assert!(!s.evidence.confirmed);
+        s.evidence
+            .observe(11, Some(7), game + Duration::from_secs(15));
+        s.confirm_start(game + Duration::from_secs(15));
+        assert_eq!(s.started.unwrap().1, game);
+        s.stop();
+        assert!(matches!(
+            s.checkpoint(),
+            Some(Change::Playtime {
+                elapsed: 25000..=29999,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn launcher_cannot_track_itself_even_via_alias_or_shortcut() {
+        let root = std::env::temp_dir().join(format!("luma-check-{}", profile::new_id().unwrap()));
+        fs::create_dir(&root).unwrap();
+        let game = root.join("Game.exe");
+        let alias = root.join("Alias.exe");
+        let launcher = root.join("Launcher.exe");
+        let shortcut = root.join("Shortcut.lnk");
+        fs::write(&game, []).unwrap();
+        fs::write(&launcher, []).unwrap();
+        fs::hard_link(&game, &alias).unwrap();
+        assert!(check_tracking(&game, Some(&launcher)).is_ok());
+        assert!(check_tracking(&launcher, None).is_err());
+        assert!(check_tracking(&game, Some(&game)).is_err());
+        assert!(check_tracking(&game, Some(&alias)).is_err());
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            {
+                let link: IShellLinkW =
+                    CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                link.SetPath(&HSTRING::from(game.as_os_str())).unwrap();
+                link.cast::<IPersistFile>()
+                    .unwrap()
+                    .Save(&HSTRING::from(shortcut.as_os_str()), true)
+                    .unwrap();
+                assert_eq!(
+                    normal_path(&executable(&shortcut).unwrap()),
+                    normal_path(&game)
+                );
+                assert!(check_tracking(&game, Some(&shortcut)).is_err());
+            }
+            CoUninitialize();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_final_write_retries_only_the_frozen_interval() {
+        let mut session = pending_session();
+        session.started = Some((100, Instant::now() - Duration::from_secs(61)));
         let Some(Change::Playtime { elapsed: first, .. }) = session.checkpoint() else {
             panic!()
         };

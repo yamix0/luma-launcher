@@ -103,14 +103,28 @@ pub(super) struct Watch {
 }
 
 impl Watch {
-    pub fn start(locations: Locations, wake: Arc<dyn Fn(bool) + Send + Sync>) -> Self {
+    pub fn start(
+        locations: Locations,
+        excluded: Vec<PathBuf>,
+        wake: Arc<dyn Fn(bool) + Send + Sync>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let (signal, rx) = mpsc::sync_channel(1);
         let changed = signal.clone();
         let stopped = stop.clone();
+        // Tests create files immediately after construction. Wait for the
+        // subscriptions there only, keeping production startup asynchronous.
+        #[cfg(test)]
+        let (ready, subscribed) = mpsc::channel();
         let worker = thread::spawn(move || {
+            let excluded = luma_native::files::Exclusions::new(&excluded);
             let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-                if event.as_ref().map_or(true, relevant) {
+                if event.as_ref().map_or(true, |e| {
+                    relevant(e)
+                        && (e.need_rescan()
+                            || e.paths.is_empty()
+                            || e.paths.iter().any(|p| !excluded.contains(p)))
+                }) {
                     let _ = changed.try_send(());
                 }
             })
@@ -129,6 +143,8 @@ impl Watch {
                     current.insert(dir, mode);
                 }
             }
+            #[cfg(test)]
+            ready.send(()).unwrap();
             while !stopped.load(Ordering::Relaxed) {
                 if rx.recv_timeout(RECONCILE).is_ok() {
                     let start = Instant::now();
@@ -158,6 +174,10 @@ impl Watch {
                 wake(true);
             }
         });
+        #[cfg(test)]
+        subscribed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("watch subscriptions");
         Self {
             stop,
             signal,

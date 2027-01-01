@@ -149,8 +149,20 @@ pub struct Scanner {
     wake: std::sync::Arc<dyn Fn(bool) + Send + Sync>,
 }
 impl Scanner {
+    pub fn configure(&mut self, locations: Locations, excluded: Vec<PathBuf>, live: bool) {
+        if let Some(old) = self._watch.take() {
+            std::thread::spawn(move || drop(old));
+        }
+        self.locations = locations;
+        self._watch =
+            live.then(|| live::Watch::start(self.locations.clone(), excluded, self.wake.clone()));
+        if !live {
+            self.pending = false;
+        }
+    }
     pub fn new(
         locations: Locations,
+        excluded: Vec<PathBuf>,
         live: bool,
         cache_enabled: bool,
         wake: impl Fn(bool) + Send + Sync + 'static,
@@ -158,7 +170,11 @@ impl Scanner {
         let (send, rx) = mpsc::channel();
         let wake = std::sync::Arc::new(wake);
         let watch = if live {
-            Some(live::Watch::start(locations.clone(), wake.clone()))
+            Some(live::Watch::start(
+                locations.clone(),
+                excluded,
+                wake.clone(),
+            ))
         } else {
             None
         };
@@ -179,7 +195,7 @@ impl Scanner {
     pub fn start(&mut self, profile: Profile, reviewing: bool) {
         self.preview(profile, reviewing, None)
     }
-    pub fn deep_scan(&mut self, profile: Profile, path: PathBuf) {
+    pub fn deep_scan(&mut self, profile: Profile, path: Vec<PathBuf>) {
         self.preview(profile, false, Some(path))
     }
     pub fn cancel_deep(&self) {
@@ -194,7 +210,7 @@ impl Scanner {
         let job = self.deep.as_ref()?;
         Some(job.progress.lock().ok()?.clone())
     }
-    fn preview(&mut self, profile: Profile, reviewing: bool, path: Option<PathBuf>) {
+    fn preview(&mut self, profile: Profile, reviewing: bool, path: Option<Vec<PathBuf>>) {
         if self.busy {
             return;
         }
@@ -215,12 +231,25 @@ impl Scanner {
                 luma_native::Cache::default()
             };
             let mut report = if let Some((path, job)) = path.zip(deep) {
-                luma_native::deep_scan(&path, &library, &cache, &job.stop, |progress| {
-                    *job.progress.lock().unwrap() = progress;
-                    wake(false);
-                })?
+                luma_native::deep_scan_many(
+                    &path,
+                    &profile.excluded,
+                    &library,
+                    &cache,
+                    &job.stop,
+                    |progress| {
+                        *job.progress.lock().unwrap() = progress;
+                        wake(false);
+                    },
+                )?
             } else {
-                luma_native::discover_cached(&locations, &library, true, &cache)
+                luma_native::discover_filtered(
+                    &locations,
+                    &library,
+                    true,
+                    &cache,
+                    &profile.excluded,
+                )
             };
             let cache_status = cache.finish();
             let warning = if report["truncated"] == true {

@@ -19,7 +19,7 @@ use windows::{
     Win32::{Foundation::ERROR_SUCCESS, Storage::FileSystem::FILE_SHARE_READ, System::Registry::*},
 };
 
-const REPO: &str = "eve2k/luma-laucnher";
+const REPO: &str = "yamix0/luma-launcher";
 const MAX_SIZE: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone)]

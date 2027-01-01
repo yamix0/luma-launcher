@@ -109,3 +109,28 @@ pub fn executable(path: &Path) -> Option<Option<FileId>> {
     }
     Some(identity(&f))
 }
+
+#[derive(Default)]
+pub struct Exclusions(Vec<String>);
+impl Exclusions {
+    pub fn new(paths: &[PathBuf]) -> Self {
+        Self(
+            paths
+                .iter()
+                .flat_map(|p| [Some(key(p)), deep_root(p).ok().map(|d| key(&d))])
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .collect(),
+        )
+    }
+    pub fn contains(&self, p: &Path) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let name = key(p);
+        self.0.iter().any(|root| {
+            name.strip_prefix(root)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with('\\'))
+        })
+    }
+}

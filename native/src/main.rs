@@ -16,6 +16,7 @@ mod playback;
 mod profile;
 mod render;
 mod review;
+mod settings;
 mod tray;
 mod updater;
 mod view;

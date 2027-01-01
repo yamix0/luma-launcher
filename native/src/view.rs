@@ -1,4 +1,5 @@
 use crate::island::Island;
+use crate::playback::StopState;
 use crate::render::{rect, rgb, Canvas, Color, Rect};
 use crate::{
     artwork::Artwork,
@@ -29,6 +30,10 @@ pub enum Page {
     Artwork,
     Launch,
     ChooseLaunch,
+    Manage,
+    ArtTools,
+    ResetArt,
+    Uninstall,
 }
 pub struct Editor {
     pub id: usize,
@@ -44,6 +49,7 @@ impl Menu {
                 "Scan libraries",
                 "Review skipped games",
                 "Deep scan…",
+                "Deep scan saved folders",
             ],
             Self::Library => &["Scan libraries", "SteamGridDB API key", "Check for updates"],
             Self::Game => &[
@@ -51,7 +57,7 @@ impl Menu {
                 "Edit collection",
                 "Artwork   ›",
                 "Launch settings   ›",
-                "Open game folder",
+                "Manage game   ›",
                 "Hide game",
                 "Remove from library",
             ],
@@ -131,6 +137,7 @@ pub struct View {
     pub all: bool,
     pub menu: Option<Menu>,
     pub island: Island,
+    pub settings: crate::settings::Panel,
     pub adding: Island,
     pub searching: Island,
     more: Island,
@@ -140,6 +147,9 @@ pub struct View {
     library_position: Option<(usize, usize)>,
     pub heart: crate::island::HeartBounce,
     play_island: crate::island::PlayIsland,
+    stop_island: Island,
+    pub stop_state: StopState,
+    pub session_ms: u64,
     pub source: &'static str,
     pub group: Option<String>,
     pub groups: Vec<String>,
@@ -232,6 +242,7 @@ impl View {
             lifts: Vec::new(),
             menu: None,
             island: Island::default(),
+            settings: Default::default(),
             adding: Island::default(),
             searching: Island::default(),
             more: Default::default(),
@@ -241,6 +252,9 @@ impl View {
             library_position: None,
             heart: Default::default(),
             play_island: Default::default(),
+            stop_island: Default::default(),
+            stop_state: Default::default(),
+            session_ms: 0,
             add: Rect::default(),
             scan: Rect::default(),
             update: Rect::default(),
@@ -549,9 +563,11 @@ impl View {
             self.hover = None;
             return changed;
         }
+        let play = self.play_button();
+        let over = self.pointer.is_some_and(|(x, y)| play.contains(x, y));
         self.pointer = Some((x, y));
-        let hit = self.hit(x, y);
-        let changed = hit != self.hover;
+        let hit = if self.detail { None } else { self.hit(x, y) };
+        let changed = hit != self.hover || over != play.contains(x, y);
         self.hover = hit;
         changed
     }
@@ -748,6 +764,41 @@ impl View {
                 "L   Choose launcher…",
                 "Cancel",
             ],
+            (Menu::Game, Page::Manage)
+                if self
+                    .shown
+                    .get(self.selected)
+                    .is_some_and(|&i| !self.games[i].installed) =>
+            {
+                &[
+                    "‹  Back",
+                    "Open game folder",
+                    "Locate missing game…",
+                    "Uninstall game…",
+                ]
+            }
+            (Menu::Game, Page::Manage) => &[
+                "‹  Back",
+                "Open game folder",
+                "Repair game path…",
+                "Uninstall game…",
+            ],
+            (Menu::Game, Page::Uninstall) => &["‹  Cancel", "Open uninstaller", "Open game folder"],
+            (Menu::Game, Page::ArtTools) => &[
+                "‹  Back",
+                "Cover to background",
+                "Background to cover",
+                "Artwork sources",
+                "Remove custom art   ›",
+            ],
+            (Menu::Game, Page::ResetArt) => &[
+                "‹  Back",
+                "Remove cover",
+                "Remove background",
+                "Remove logo",
+                "Remove icon",
+                "Reset all artwork",
+            ],
             (Menu::Game, Page::Artwork) => &[
                 "‹  Back",
                 "Find artwork",
@@ -755,6 +806,7 @@ impl View {
                 "Choose background",
                 "Choose logo",
                 "Browse SteamGridDB",
+                "Manage artwork   ›",
             ],
             (Menu::Game, Page::Launch) if self.managed_launch() => &[
                 "‹  Back",
@@ -774,9 +826,7 @@ impl View {
                 "Reset tracking",
                 "Find Launcher.exe",
             ],
-            (Menu::Library, _) if self.update_label.is_none() => {
-                &["Scan libraries", "SteamGridDB API key"]
-            }
+            (Menu::Library, _) => self.settings.labels(),
             _ => menu.items(),
         }
     }
@@ -793,6 +843,19 @@ impl View {
         self.rows(menu).len()
     }
     fn row_label(&self, menu: Menu, i: usize) -> &str {
+        if menu == Menu::Game && self.page == Page::Uninstall && i == 1 {
+            if let Some(game) = self.shown.get(self.selected).map(|&i| &self.games[i]) {
+                return if game.steam.is_some() {
+                    "Uninstall via Steam…"
+                } else if game.epic.is_some() {
+                    "Open Epic library"
+                } else if game.portable {
+                    "Portable · Show files"
+                } else {
+                    "Windows installed apps"
+                };
+            }
+        }
         if menu == Menu::Game && self.page == Page::Launch && !self.managed_launch() {
             if let Some(g) = self
                 .shown
@@ -857,6 +920,9 @@ impl View {
         self.rows(menu)[i]
     }
     fn row_height(&self, menu: Menu) -> f32 {
+        if menu == Menu::Library {
+            return ((self.height - self.scan.bottom() - 32.) / 6.).clamp(26., 40.);
+        }
         if menu != Menu::Source {
             return 40.;
         }
@@ -875,6 +941,16 @@ impl View {
             Menu::Game => self.more_button(),
             Menu::Source => self.source_button(),
         };
+        if menu == Menu::Library {
+            let width =
+                (anchor.right() - self.favorite.right() - self.add.w - 116.).clamp(214., 304.);
+            return rect(
+                anchor.right() - width,
+                anchor.bottom() + 8.,
+                width,
+                12. + 6. * self.row_height(menu),
+            );
+        }
         let height = 12. + self.row_height(menu) * self.row_count(menu) as f32;
         let y = match menu {
             Menu::Source if self.all => anchor.bottom() + 4.,
@@ -912,7 +988,9 @@ impl View {
     }
 
     pub fn moving(&self) -> bool {
-        self.close_prompt.moving()
+        self.settings.slide.is_some()
+            || self.settings.switch.is_some()
+            || self.close_prompt.moving()
             || self.gallery.moving()
             || self.review.moving()
             || self.glide.is_some()
@@ -926,10 +1004,12 @@ impl View {
             || self.adding.active()
             || self.searching.active()
             || self.play_island.active()
+            || self.stop_island.active()
             || self.more.active()
             || self.heart.active()
     }
     pub fn sync_islands(&mut self, motion: bool, now: std::time::Instant) {
+        self.settings.tick(now, motion);
         self.close_prompt.tick(motion, now);
         self.gallery.tick(motion, now);
         self.review.tick(motion, now);
@@ -951,6 +1031,21 @@ impl View {
             .sync(self.menu == Some(Menu::Source), motion, now);
         self.play_island
             .update(self.playing, self.waiting, motion, now);
+        let hovered = self.menu.is_none()
+            && self
+                .pointer
+                .is_some_and(|(x, y)| self.play_button().contains(x, y));
+        let show_stop = match self.stop_state {
+            StopState::Unavailable => false,
+            StopState::Ready => hovered,
+            _ => true,
+        };
+        self.stop_island.sync(
+            show_stop && self.playing.is_some() && !self.waiting,
+            motion,
+            now,
+        );
+        self.stop_island.tick(now);
         self.island
             .sync(self.menu == Some(Menu::Library), motion, now);
         self.adding.sync(self.menu == Some(Menu::Add), motion, now);
@@ -1103,7 +1198,11 @@ impl View {
             };
             label(
                 p,
-                if settings { "Settings" } else { "Add game" },
+                if settings {
+                    self.settings.title()
+                } else {
+                    "Add game"
+                },
                 header,
                 15.,
                 700,
@@ -1122,10 +1221,183 @@ impl View {
                 );
                 let mut rows = self.menu_rect(kind);
                 rows.x = panel.bounds.x;
-                self.paint_menu_rows(p, kind, rows, panel.rows);
+                if settings {
+                    self.paint_settings(p, rows, panel.rows);
+                } else {
+                    self.paint_menu_rows(p, kind, rows, panel.rows);
+                }
             }
             p.unclip();
         }
+    }
+
+    fn paint_settings(&self, p: &Canvas, bounds: Rect, opacity: f32) {
+        use crate::settings::Page::*;
+        let s = &self.settings;
+        let Some(profile) = &s.profile else { return };
+        let t = if s.slide.is_some() { s.progress } else { 1. };
+        let a = opacity * t;
+        let h = self.row_height(Menu::Library);
+        let page = s.page;
+        let narrow = bounds.w < 250.;
+        let x = bounds.x + 6. + (1. - t) * 12.;
+        let right = bounds.right() - 20.;
+        for (i, name) in s.labels().iter().enumerate() {
+            let row = rect(x, bounds.y + 6. + i as f32 * h, bounds.w - 12., h);
+            let back = !matches!(page, Home | Welcome) && i == 0;
+            let disabled = matches!((page, i), (About, 1) | (Notes, 1..=3))
+                || (page == About && i == 3 && !s.installed)
+                || (page == General && i == 3 && s.startup.is_none())
+                || (matches!(page, Folders | Excluded) && i > 1 && s.folders(profile).is_empty());
+            if !disabled
+                && (s.selected == Some(i) || self.pointer.is_some_and(|(x, y)| row.contains(x, y)))
+            {
+                p.fill(row, 10., LIME.alpha(0.12 * a));
+            }
+            let mut left = row.x + 12.;
+            if page == Home || back {
+                let icon = if back {
+                    '\u{e72b}'
+                } else {
+                    [
+                        '\u{e713}', '\u{e790}', '\u{e8f1}', '\u{e91b}', '\u{e946}', '\u{e72c}',
+                    ][i]
+                };
+                p.icon(icon, rect(left, row.y, 18., h), 15., LIME.alpha(a));
+                left += 29.;
+            }
+            let toggle = s.toggle(i).map(|(_, v)| v).or_else(|| {
+                if page == Welcome && i < 2 {
+                    Some(if i == 0 { s.grid } else { s.reduced })
+                } else if page == General && i == 3 {
+                    s.startup
+                } else {
+                    None
+                }
+            });
+            let value = match (page, i) {
+                (General, 1) => {
+                    if profile.tray {
+                        "Tray"
+                    } else if profile.ask {
+                        "Ask"
+                    } else {
+                        "Exit"
+                    }
+                }
+                (General, 3) if disabled => "—",
+                (About, 1) => env!("CARGO_PKG_VERSION"),
+                (About, 3) if disabled => "—",
+                (Home, 5) => "F5",
+                _ => "",
+            };
+            let limit = if toggle.is_some() || !value.is_empty() {
+                46.
+            } else {
+                17.
+            };
+            let name = if page == About && i == 3 {
+                self.update_label.as_deref().unwrap_or(name)
+            } else {
+                *name
+            };
+            let color = if page == Welcome && i == 2 || page == Install && i == 1 {
+                LIME
+            } else if back {
+                MUTED
+            } else if matches!(page, Folders | Excluded) && i == 4 {
+                PINK
+            } else {
+                TEXT
+            };
+            label(
+                p,
+                name,
+                rect(left, row.y, right - left - limit, h),
+                if narrow { 13. } else { 15. },
+                550,
+                color.alpha(if disabled { a * 0.54 } else { a }),
+            );
+            if let Some(on) = toggle {
+                let progress = if self.settings.switch.is_some_and(|(index, _)| index == i) {
+                    self.settings.travel
+                } else {
+                    1.
+                };
+                let pos = if on { progress } else { 1. - progress };
+                p.fill(
+                    rect(right - 34., row.cy() - 10., 34., 20.),
+                    10.,
+                    if on {
+                        LIME.alpha(a)
+                    } else {
+                        TEXT.alpha(a * 0.2)
+                    },
+                );
+                p.circle(
+                    right - 24. + pos * 14.,
+                    row.cy(),
+                    7.,
+                    if on { INK.alpha(a) } else { TEXT.alpha(a) },
+                );
+            } else if !value.is_empty() {
+                center(
+                    p,
+                    value,
+                    rect(right - 46., row.y, 48., h),
+                    13.,
+                    600,
+                    LIME.alpha(a),
+                );
+            } else if (page == Home && i < 5) || (page == Library && matches!(i, 3 | 4)) {
+                p.icon(
+                    '\u{e76c}',
+                    rect(right - 14., row.y, 14., h),
+                    12.,
+                    MUTED.alpha(a),
+                );
+            }
+        }
+        let hint = match page {
+            Welcome => "Review games before adding.".into(),
+            Install => "Your library will be kept.".into(),
+            Notes => format!("Luma {} · Windows x64", env!("CARGO_PKG_VERSION")),
+            ClearCache => "Custom artwork will be kept.".into(),
+            Cache => "Only downloaded images.".into(),
+            Folders | Excluded => s
+                .folders(profile)
+                .get(s.folder)
+                .map(|path| {
+                    format!(
+                        "{}/{}   {}",
+                        s.folder + 1,
+                        s.folders(profile).len(),
+                        path.display()
+                    )
+                })
+                .unwrap_or_else(|| "No saved folders".into()),
+            General if !s.installed => "Startup requires an installed copy.".into(),
+            General => "Choose Ask, Tray or Exit when closing.".into(),
+            Appearance => "Turn animations off for reduced motion.".into(),
+            Artwork => "Manual artwork always takes priority.".into(),
+            About if !s.installed => "Portable build · Updates in installed builds".into(),
+            About => "Updates are verified before install.".into(),
+            _ => return,
+        };
+        let y = bounds.y + 6. + h * s.labels().len() as f32;
+        p.fill(
+            rect(x + 12., y + 2., bounds.w - 36., 1.),
+            0.,
+            TEXT.alpha(a * 0.1),
+        );
+        label(
+            p,
+            &hint,
+            rect(x + 12., y + 4., bounds.w - 36., bounds.bottom() - y - 8.),
+            12.,
+            450,
+            MUTED.alpha(a),
+        );
     }
 
     fn paint_menu_rows(&self, p: &Canvas, menu: Menu, bounds: Rect, opacity: f32) {
@@ -1575,7 +1847,7 @@ impl View {
             if self.waiting {
                 "Launching…".into()
             } else {
-                "Running".into()
+                format!("Running · {}", session_time(self.session_ms))
             }
         } else if game.play_ms > 0 {
             format!("{}   ·   {}", source, duration(game.play_ms))
@@ -1654,7 +1926,12 @@ impl View {
         } else {
             (self.row_top() * 0.62).max(220.).min(self.row_top() - 112.)
         };
-        rect(self.grid.x, y, self.play_island.width(), 52.)
+        rect(
+            self.grid.x,
+            y,
+            self.play_island.width() + self.stop_island.expansion() * 14.,
+            52.,
+        )
     }
     pub fn heart_button(&self) -> Rect {
         rect(
@@ -1900,9 +2177,21 @@ impl View {
             } else {
                 "Missing"
             };
-            let status = match &game.collection {
-                Some(name) if !name.is_empty() => format!("{status}   ·   {name}"),
-                _ => status.to_owned(),
+            let status = if active && !self.waiting {
+                format!(
+                    "{}   ·   Session {}",
+                    match self.stop_state {
+                        StopState::Closing | StopState::Quitting => "Stopping",
+                        StopState::CanForce => "Check game",
+                        _ => "Running",
+                    },
+                    session_time(self.session_ms)
+                )
+            } else {
+                match &game.collection {
+                    Some(name) if !name.is_empty() => format!("{status}   ·   {name}"),
+                    _ => status.to_owned(),
+                }
             };
             let color = if game.installed { LIME } else { PINK };
             p.circle(x + 4., title.y - 14., 4., color);
@@ -1969,16 +2258,33 @@ impl View {
                     }
                 }
                 if running > 0. {
-                    p.circle(play.cx() - 43., play.cy(), 9., accent.alpha(0.14 * running));
-                    p.circle(play.cx() - 43., play.cy(), 4., accent.alpha(running));
+                    let t = self.stop_island.expansion().clamp(0., 1.);
+                    let green = running * (1. - 2. * t).max(0.);
+                    let red = running * (2. * t - 1.).max(0.);
+                    p.fill(play, 26., rgb(0x492032).alpha(running * t));
+                    p.circle(play.cx() - 43., play.cy(), 9., accent.alpha(0.14 * green));
+                    p.circle(play.cx() - 43., play.cy(), 4., accent.alpha(green));
                     center(
                         p,
                         "Running",
                         play.offset(10., 0.),
                         17.,
                         700,
-                        accent.alpha(running),
+                        accent.alpha(green),
                     );
+                    if red > 0. {
+                        let caption = match self.stop_state {
+                            StopState::Closing | StopState::Quitting => "Stopping…",
+                            StopState::CanForce => "Force quit…",
+                            _ => "Stop game",
+                        };
+                        p.fill(
+                            rect(play.cx() - 60., play.cy() - 6., 12., 12.),
+                            3.,
+                            PINK.alpha(red),
+                        );
+                        center(p, caption, play.offset(10., 0.), 17., 700, PINK.alpha(red));
+                    }
                 }
             }
             let bounce = self.heart.amount;
@@ -2073,6 +2379,10 @@ fn pill(p: &Canvas, r: Rect) {
     p.fill(r, r.h / 2., rgb(0x687083).alpha(0.24));
     p.stroke(r, r.h / 2., 1., TEXT.alpha(0.16));
 }
+fn session_time(ms: u64) -> String {
+    let s = ms / 1000;
+    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
 fn duration(ms: u64) -> String {
     let minutes = ms / 60000;
     if ms == 0 {
@@ -2095,6 +2405,12 @@ fn center(p: &Canvas, s: &str, r: Rect, size: f32, weight: u16, color: Color) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_clock_does_not_roll_over_at_checkpoints_or_midnight() {
+        assert_eq!(session_time(59_999), "00:00:59");
+        assert_eq!(session_time(60_000), "00:01:00");
+        assert_eq!(session_time(90_061_000), "25:01:01");
+    }
     #[test]
     fn filters_keep_hidden_and_removed_out_of_normal_views() {
         let games=(0..10).map(|i|Game::from_record(&serde_json::json!({"id":i.to_string(),"file":"demo.exe","title":format!("Test {i}"),"lastPlayed":i,"collection":format!("Group {i}"),"hidden":i>=8,"lumaRemoved":i==9})).unwrap()).collect();
@@ -2161,10 +2477,18 @@ mod tests {
         let game =
             Game::from_record(&serde_json::json!({"id":"a","title":"A","file":"a.exe"})).unwrap();
         let mut v = View::new(vec![game], 690., 420.);
-        assert_eq!(v.row_count(Menu::Library), 2);
+        assert_eq!(v.row_count(Menu::Library), 6);
         for detail in [true, false] {
             v.detail = detail;
-            for page in [Page::Main, Page::Artwork, Page::Launch] {
+            for page in [
+                Page::Main,
+                Page::Artwork,
+                Page::Launch,
+                Page::Manage,
+                Page::ArtTools,
+                Page::ResetArt,
+                Page::Uninstall,
+            ] {
                 v.open_more(page);
                 v.sync_islands(false, std::time::Instant::now());
                 let r = v.menu_rect(Menu::Game);
@@ -2235,7 +2559,8 @@ mod tests {
         assert_eq!(v.menu_item(menu.cx(), menu.y + 26.), Some(0));
         assert_eq!(v.menu_item(menu.cx(), menu.y + 66.), Some(1));
         assert_eq!(v.menu_item(menu.cx(), menu.y + 106.), Some(2));
-        assert_eq!(v.menu_item(menu.cx(), menu.y + 130.), None);
+        assert_eq!(v.menu_item(menu.cx(), menu.y + 130.), Some(3));
+        assert_eq!(v.menu_item(menu.cx(), menu.y + 249.), None);
         v.resize(730., 470.);
         assert!(v.menu.is_none());
         assert!(v.island.panel(v.scan, v.menu_rect(Menu::Library)).is_none());

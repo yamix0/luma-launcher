@@ -113,10 +113,9 @@ fn preserves_existing_path_for_duplicates() {
 fn watches_new_installations_without_polling() {
     let locations = fixture();
     let (tx, rx) = mpsc::channel();
-    let scanner = Scanner::new(locations.clone(), true, true, move |changed| {
+    let scanner = Scanner::new(locations.clone(), vec![], true, true, move |changed| {
         let _ = tx.send(changed);
     });
-    std::thread::sleep(std::time::Duration::from_millis(150));
     epic(&locations.epic, 8);
     assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
     assert_eq!(scan(&locations).len(), 1);
@@ -200,7 +199,7 @@ fn live_install_in_existing_nested_folder_only_proposes_until_confirmed() {
     let profile = Profile::open(library.clone());
     locations.roots.push(root);
     let (tx, rx) = mpsc::channel();
-    let mut scanner = Scanner::new(locations, true, true, move |event| {
+    let mut scanner = Scanner::new(locations, vec![], true, true, move |event| {
         let _ = tx.send(event);
     });
     scanner.start(profile.clone(), false);
@@ -255,7 +254,7 @@ fn deep_scan_cancel_and_preview_leave_profile_untouched_until_commit() {
     fs::write(root.join("Novel.pck"), b"GDPC").unwrap();
     let profile = Profile::open(library.clone());
     let (tx, rx) = mpsc::channel();
-    let mut scanner = Scanner::new(locations, false, true, move |_| {
+    let mut scanner = Scanner::new(locations, vec![], false, true, move |_| {
         let _ = tx.send(());
     });
     let wait = |s: &mut Scanner| loop {
@@ -264,11 +263,11 @@ fn deep_scan_cancel_and_preview_leave_profile_untouched_until_commit() {
             break result;
         }
     };
-    scanner.deep_scan(profile.clone(), root.clone());
+    scanner.deep_scan(profile.clone(), vec![root.clone()]);
     scanner.cancel_deep();
     assert!(matches!(wait(&mut scanner),Err(e) if e.kind()==io::ErrorKind::Interrupted));
     assert_eq!(fs::read(&library).unwrap(), b"[]");
-    scanner.deep_scan(profile.clone(), root);
+    scanner.deep_scan(profile.clone(), vec![root]);
     let Outcome::Preview(rows, _, _) = wait(&mut scanner).unwrap() else {
         panic!()
     };

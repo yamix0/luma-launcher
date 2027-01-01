@@ -1,4 +1,4 @@
-param([switch]$LaunchChoice, [switch]$ClosePrompt, [switch]$ArtworkMenu, [switch]$Variants, [switch]$Portable, [switch]$Deep, [switch]$Scan, [string]$Binary = "$PSScriptRoot\..\target\release\luma-native.exe")
+param([switch]$Welcome, [switch]$SessionStop, [switch]$SettingsIsland, [switch]$LaunchChoice, [switch]$ClosePrompt, [switch]$ArtworkMenu, [switch]$Variants, [switch]$Portable, [switch]$Deep, [switch]$Scan, [string]$Binary = "$PSScriptRoot\..\target\release\luma-native.exe")
 $ErrorActionPreference = 'Stop'
 if ($Variants) { $Portable = $true }
 if ($Portable) { $Deep = $true }
@@ -87,8 +87,43 @@ if ($Scan -or $Deep) {
     if ($Scan) { $prefs = @{motion=$true;auto=$true;liveDiscovery=$false;closeMode='exit';roots=@($fixture);ignored=@($target)} | ConvertTo-Json }
 }
 if ($ClosePrompt) { $prefs = $prefs.Replace('"exit"', '"ask"') }
-[IO.File]::WriteAllText($settings, $prefs)
-[IO.File]::WriteAllText($library, '[{"id":"a","title":"Demo","file":"fixture.exe","playMs":12345,"legacy":true}]')
+if (!$Welcome) {
+    [IO.File]::WriteAllText($settings, $prefs)
+    [IO.File]::WriteAllText($library, '[{"id":"a","title":"Demo","file":"fixture.exe","playMs":12345,"legacy":true}]')
+}
+if ($SessionStop) {
+    $target=Join-Path $dir 'SessionFixture.exe'
+    $marker=Join-Path $dir 'close.txt'
+    [IO.File]::WriteAllText("$dir\SessionFixture.cs", @'
+using System.IO;
+using System.Windows.Forms;
+class SessionFixture : Form {
+    protected override bool ShowWithoutActivation { get {return true;} }
+    static void Main(string[] args) {
+        var dir = System.AppDomain.CurrentDomain.BaseDirectory;
+        var form = new SessionFixture {Text="Test game",Width=480,Height=320,ShowInTaskbar=false,
+            StartPosition=FormStartPosition.Manual,Left=-4000,Top=-4000};
+        if(args.Length==0) {
+            File.WriteAllText(Path.Combine(dir,"pid.txt"),System.Diagnostics.Process.GetCurrentProcess().Id.ToString());
+            form.FormClosing += delegate(object sender, FormClosingEventArgs e) {
+                File.AppendAllText(Path.Combine(dir,"close.txt"),"C");
+                e.Cancel=!File.Exists(Path.Combine(dir,"allow.txt"));
+            };
+        }
+        var timer = new Timer {Interval=args.Length>0 && args[0]=="duplicate" ? 3500 : 90000};
+        timer.Tick += delegate { System.Environment.Exit(0); };
+        timer.Start();
+        Application.Run(form);
+    }
+}
+'@)
+    & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe "/out:$target" "$dir\SessionFixture.cs"
+    if ($LASTEXITCODE) { throw 'Cannot build session fixture' }
+    $null=New-Item -ItemType Directory "$dir\other"
+    Copy-Item -LiteralPath $target -Destination "$dir\other\SessionFixture.exe"
+    $record=@{id='a';title='Test game';file=$target;direct=$true;playMs=12000}
+    [IO.File]::WriteAllText($library,(ConvertTo-Json -InputObject @($record)))
+}
 if ($LaunchChoice) {
     $target = Join-Path $dir 'Fixture.exe'
     $marker = Join-Path $dir 'started.txt'
@@ -158,21 +193,109 @@ try {
     $width = $rect[2] / $scale
     $height = $rect[3] / $scale
     $pad = $width * 0.05
+    if ($Welcome) {
+        if ((Test-Path $library) -or (Test-Path $settings)) { throw 'First run wrote before setup' }
+        $y = [Math]::Min(44,[Math]::Max(18,$height*0.046))
+        foreach ($row in 0,1,3) { Send-LumaClick ($width-$pad-80) ($y+76+40*$row) }
+        $value = Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json
+        if (!$value.gridOnStart -or $value.motion -or $value.welcome -or $value.auto -or $value.liveDiscovery -or (Test-Path $library)) { throw "Unexpected first-run settings in $dir" }
+        Write-Output 'PASS first launch, grid, reduced motion and manual setup without imports'
+        return
+    }
+    if ($SessionStop) {
+        function Send-SessionKey([int]$code=13) {
+            [void][LumaManagement]::PostMessage($hwnd,0x100,$code,0)
+            Start-Sleep -Milliseconds 500
+        }
+        $decoy=Start-Process -FilePath "$dir\other\SessionFixture.exe" -ArgumentList 'decoy' -PassThru -WindowStyle Hidden
+        try {
+            Send-SessionKey
+            Start-Sleep -Seconds 19
+            $game=Get-Process -Id ([int][IO.File]::ReadAllText("$dir\pid.txt"))
+            # Retain a process handle to read the exit code even after Windows releases the PID.
+            $null=$game.Handle
+            if ($game.ProcessName -ne 'SessionFixture') { throw 'Unexpected fixture process' }
+            $duplicate=Start-Process -FilePath $target -ArgumentList 'duplicate' -PassThru -WindowStyle Hidden
+            Start-Sleep -Milliseconds 600
+            Send-SessionKey
+            if ($duplicate.HasExited -or $game.HasExited -or (Test-Path $marker)) { throw "Ambiguous session was closed in $dir" }
+            if (!$duplicate.WaitForExit(6000)) {throw 'Duplicate did not exit'}
+            Send-SessionKey
+            if ([IO.File]::ReadAllText($marker) -ne 'C') {throw "Missing normal close request in $dir"}
+            Send-SessionKey
+            Start-Sleep -Seconds 6
+            Send-SessionKey
+            Send-SessionKey
+            if ($game.HasExited -or $decoy.HasExited) {throw 'Force confirmation did not default to cancel'}
+            Send-SessionKey
+            Send-SessionKey 39
+            Send-SessionKey
+            if (!$game.WaitForExit(4000) -or $game.ExitCode -ne 1 -or $decoy.HasExited) { throw "Force quit exited=$($game.HasExited) code=$($game.ExitCode) decoyExited=$($decoy.HasExited) in $dir" }
+            Start-Sleep -Seconds 2
+            $first=(Get-Content $library -Raw|ConvertFrom-Json)[0].playMs
+            if ($first -lt 30000) {throw 'First session did not commit'}
+            [IO.File]::WriteAllText("$dir\allow.txt","yes")
+            Send-SessionKey
+            Start-Sleep -Seconds 19
+            $next=Get-Process -Id ([int][IO.File]::ReadAllText("$dir\pid.txt"))
+            $null=$next.Handle
+            Send-SessionKey
+            if (!$next.WaitForExit(4000) -or $next.ExitCode -ne 0 -or $decoy.HasExited) {throw "Wrong graceful close result in $dir"}
+            Start-Sleep -Seconds 2
+            if ((Get-Content $library -Raw|ConvertFrom-Json)[0].playMs -le $first -or [IO.File]::ReadAllText($marker) -ne 'CC') {throw 'Wrong time or repeated WM_CLOSE'}
+            Write-Output 'Passed ambiguous instance refusal, cancel, confirmed force quit, same-name decoy, graceful exit and playtime'
+        } finally {
+            if (!$decoy.HasExited) {$decoy.Kill()}
+        }
+        return
+    }
+    if ($SettingsIsland) {
+        $before=[IO.File]::ReadAllText($library)
+        function Send-SettingsKeys([int[]]$Keys) {
+            foreach($key in $Keys) {
+                [void][LumaManagement]::PostMessage($hwnd,0x100,$key,0)
+                Start-Sleep -Milliseconds 100
+            }
+            Start-Sleep -Milliseconds 400
+        }
+        $y=[Math]::Min(44,[Math]::Max(18,$height*0.046))
+        $x=$width-$pad-80
+        Send-LumaClick ($width-$pad-21) ($y+21)
+        Send-LumaClick $x ($y+116)
+        Send-LumaClick $x ($y+116)
+        $value=Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json
+        if ($value.motion -ne $false) { throw "Motion switch failed in $dir" }
+        Send-SettingsKeys @(27,40,13,40,40,40,13)
+        $value=Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json
+        if ($value.returnAfterGame -ne $false) { throw "Keyboard navigation failed in $dir" }
+        Send-SettingsKeys @(27,27,122)
+        $value=Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json
+        if (!$value.fullscreen) { throw "F11 failed in $dir" }
+        Send-SettingsKeys @(122)
+        $value=Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json
+        if ($value.fullscreen -or $value.motion -or $value.unknown -ne 42 -or $value.closeMode -ne 'exit' -or [IO.File]::ReadAllText($library) -cne $before -or [IO.File]::ReadAllText("$dir\settings.json.before-s9.bak") -cne $prefs) { throw "Preservation failed in $dir" }
+        Write-Output 'Verified Settings Island, keyboard, fullscreen, original backup and library preservation'
+        return
+    }
     if ($LaunchChoice) {
+        $original = [IO.File]::ReadAllText($library)
         [void][LumaManagement]::PostMessage($hwnd,0x100,13,0)
-        Start-Sleep -Seconds 5
+        Start-Sleep -Seconds 8
+        if ([IO.File]::ReadAllText($library) -cne $original) { throw "Failed launch wrote playtime, Recent or preferences in $dir" }
         $game = (Get-Content -Raw -LiteralPath $library | ConvertFrom-Json)[0]
         if ($game.direct -or $game.launcher -or [IO.File]::ReadAllText($marker) -cne 'D') { throw "Direct trial failed in $dir" }
         [void][LumaManagement]::PostMessage($hwnd,0x102,108,0)
         Start-Sleep -Seconds 3
         $game = (Get-Content -Raw -LiteralPath $library | ConvertFrom-Json)[0]
-        if ($game.launcher -or [IO.File]::ReadAllText($marker) -cne 'DLG') { throw "Launcher trial failed in $dir" }
+        if ([IO.File]::ReadAllText($library) -cne $original -or [IO.File]::ReadAllText($marker) -cne 'DLG') { throw "Launcher trial failed or committed too soon in $dir" }
         Start-Sleep -Seconds 19
         $game = (Get-Content -Raw -LiteralPath $library | ConvertFrom-Json)[0]
-        if ($game.launcher -ne (Join-Path $dir 'Launcher.exe') -or !$game.legacy -or $game.playMs -le 12345) { throw "Choice or playtime failed in $dir" }
+        if ($game.launcher -ne (Join-Path $dir 'Launcher.exe') -or !$game.legacy -or !$game.lastPlayed -or $game.playMs -lt 27345) { throw "Choice or playtime failed in $dir" }
+        $confirmed = [IO.File]::ReadAllText($library)
         [void][LumaManagement]::PostMessage($hwnd,0x100,13,0)
-        Start-Sleep -Seconds 4
+        Start-Sleep -Seconds 8
         if ([IO.File]::ReadAllText($marker) -cne 'DLGLG') { throw "Second Play did not reuse the saved choice in $dir" }
+        if ([IO.File]::ReadAllText($library) -cne $confirmed) { throw "Failed repeat launch changed confirmed session in $dir" }
         Write-Output 'Passed direct trial, early exit, launcher recovery, delayed save and repeat Play'
         return
     }
@@ -259,14 +382,15 @@ try {
         $before = [IO.File]::ReadAllText($library)
         $y = [Math]::Min(44.0,[Math]::Max(18.0,$height * 0.046))
         Send-LumaClick ($width - $pad - 21) ($y + 21)
-        Send-LumaClick ($width - $pad - 90) ($y + 116)
+        Send-LumaClick ($width - $pad - 90) ($y + 196)
+        Send-LumaClick ($width - $pad - 90) ($y + 156)
         foreach ($letter in 'fixture'.ToCharArray()) {
             [void][LumaManagement]::PostMessage($hwnd, 0x102, [int]$letter, 0)
         }
         [void][LumaManagement]::PostMessage($hwnd, 0x100, 27, 0)
         Start-Sleep -Milliseconds 450
         Invoke-LumaRow 2
-        $artTop = [Math]::Max(8.0, [Math]::Min($center - 126, $height - 260))
+        $artTop = [Math]::Max(8.0, [Math]::Min($center - 146, $height - 300))
         Send-LumaClick ($pad + 414) ($artTop + 226)
         [void][LumaManagement]::PostMessage($hwnd, 0x100, 27, 0)
         Start-Sleep -Milliseconds 450

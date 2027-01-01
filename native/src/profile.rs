@@ -13,6 +13,9 @@ use std::{
 };
 
 pub enum Management {
+    ClearArt(Option<Kind>),
+    SyncArt(Kind),
+    Relocate(PathBuf, PathBuf),
     Rename(String),
     Collection(String),
     Hide(bool),
@@ -28,6 +31,37 @@ impl Management {
     fn apply(self, record: &mut Value) -> io::Result<()> {
         let watch = matches!(&self, Self::Watch(_));
         match self {
+            Self::ClearArt(which) => {
+                for kind in [Kind::Cover, Kind::Hero, Kind::Logo, Kind::Icon] {
+                    if which.is_none_or(|k| k == kind) {
+                        record[kind.name()] = Value::Null;
+                        record[format!("lumaSource_{}", kind.name())] = Value::Null;
+                    }
+                }
+            }
+            Self::SyncArt(_) => return Err(invalid("No artwork available.")),
+            Self::Relocate(old, new) => {
+                if record["file"].as_str().map(std::path::Path::new) != Some(&old) {
+                    return Err(invalid("Game changed. Reload before repairing."));
+                }
+                for field in ["watch", "launcher"] {
+                    if let Some(p) = record[field].as_str().map(std::path::Path::new) {
+                        if let (Some(from), Some(to)) = (old.parent(), new.parent()) {
+                            if let Ok(relative) = p.strip_prefix(from) {
+                                let dest = if p == old {
+                                    new.clone()
+                                } else {
+                                    to.join(relative)
+                                };
+                                if dest.is_file() {
+                                    record[field] = serde_json::to_value(dest)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                record["file"] = serde_json::to_value(new)?;
+            }
             Self::Rename(title) => {
                 let title = title.trim();
                 if title.is_empty() || title.chars().count() > 64 {
@@ -80,14 +114,20 @@ impl Management {
 }
 #[derive(Clone)]
 pub struct Profile {
+    pub grid: bool,
+    pub welcome: bool,
     pub path: PathBuf,
     pub motion: bool,
+    pub fullscreen: bool,
+    pub return_after: bool,
+    pub online: bool,
     pub scanned_logos: bool,
     pub tray: bool,
     pub ask: bool,
     backed_up: Arc<Mutex<bool>>,
     pub auto: bool,
     pub live: bool,
+    pub excluded: Vec<PathBuf>,
     pub roots: Vec<PathBuf>,
     ignored: HashSet<String>,
 }
@@ -102,6 +142,8 @@ pub enum Change {
 }
 
 pub enum Edit {
+    ArtworkInfo(String),
+    Settings(Option<Box<Profile>>),
     Reload(usize, Option<Box<Game>>),
     Probe(usize, PathBuf, bool, Option<PathBuf>),
     Add(Box<crate::library::Game>),
@@ -110,7 +152,15 @@ pub enum Edit {
 }
 
 // The scanner and this worker share Profile's read/merge/write lock.
+pub enum Maintenance {
+    Sources(String),
+    Inspect,
+    Clean,
+    Clear,
+}
 enum Job {
+    Artwork(Maintenance),
+    Settings(crate::settings::Change),
     Save(String, Change, Edit),
     Probe(usize, PathBuf, bool),
 }
@@ -127,6 +177,34 @@ impl Writer {
         std::thread::spawn(move || {
             for job in inbox {
                 let (id, change, mut edit) = match job {
+                    Job::Artwork(task) => {
+                        let result = profile.maintenance(task);
+                        let msg = result.as_ref().ok().cloned().unwrap_or_default();
+                        if done
+                            .send((Edit::ArtworkInfo(msg), result.map(|_| 0)))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        wake();
+                        continue;
+                    }
+                    Job::Settings(change) => {
+                        let result = crate::settings::save(&profile.path, change);
+                        let next = result.as_ref().ok().map(|_| {
+                            let mut next = Profile::open(profile.path.clone());
+                            next.backed_up = profile.backed_up.clone();
+                            Box::new(next)
+                        });
+                        if done
+                            .send((Edit::Settings(next), result.map(|_| 0)))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        wake();
+                        continue;
+                    }
                     Job::Save(id, change, edit) => (id, change, edit),
                     Job::Probe(id, file, retry) => {
                         let candidate = crate::library::nearby_launcher(&file);
@@ -160,6 +238,12 @@ impl Writer {
 
     pub fn submit(&mut self, id: String, change: Change, edit: Edit) -> io::Result<()> {
         self.enqueue(Job::Save(id, change, edit))
+    }
+    pub fn maintenance(&mut self, task: Maintenance) -> io::Result<()> {
+        self.enqueue(Job::Artwork(task))
+    }
+    pub fn settings(&mut self, change: crate::settings::Change) -> io::Result<()> {
+        self.enqueue(Job::Settings(change))
     }
     pub fn probe(&mut self, id: usize, file: PathBuf, retry: bool) -> io::Result<()> {
         self.enqueue(Job::Probe(id, file, retry))
@@ -202,8 +286,11 @@ impl Drop for StagedImage {
         }
     }
 }
+mod maintenance;
+use maintenance::art_source;
 impl Profile {
     pub fn open(path: PathBuf) -> Self {
+        let first = !path.exists() && !path.with_file_name("settings.json").exists();
         let settings = fs::read(path.with_file_name("settings.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -220,7 +307,12 @@ impl Profile {
         };
         Self {
             path,
+            welcome: first || settings["welcome"] == true,
+            grid: settings["gridOnStart"] == true,
             motion: settings["motion"].as_bool().unwrap_or(true),
+            fullscreen: settings["fullscreen"].as_bool().unwrap_or(false),
+            return_after: settings["returnAfterGame"].as_bool().unwrap_or(true),
+            online: settings["autoArtwork"].as_bool().unwrap_or(true),
             scanned_logos: settings["scannedLogos"].as_bool().unwrap_or(false),
             tray: settings["closeMode"] == "tray",
             ask: settings["closeMode"] != "exit",
@@ -228,6 +320,10 @@ impl Profile {
             auto,
             live: settings["liveDiscovery"].as_bool().unwrap_or(auto)
                 && settings["welcome"] != true,
+            excluded: strings("excludedFolders")
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
             roots: strings("roots").into_iter().map(PathBuf::from).collect(),
             ignored: strings("ignored")
                 .into_iter()
@@ -383,6 +479,53 @@ impl Profile {
     fn commit(&self, id: &str, change: Change, updated: &mut Option<Box<Game>>) -> io::Result<u64> {
         let mut backup = self.backed_up.lock().unwrap();
         let (bytes, mut entries) = self.read(matches!(change, Change::Add(_)))?;
+        if let Change::Manage(Management::Relocate(_, path)) = &change {
+            use luma_native::files::{executable, existing_id, key};
+            let steam = entries
+                .iter()
+                .any(|g| g["id"] == id && g["steam"].is_string());
+            let valid = if steam {
+                path.parent().is_some() && luma_native::files::directory(path)
+            } else {
+                path.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("exe") && executable(path).is_some()
+                        || ext.eq_ignore_ascii_case("lnk") && path.is_file()
+                })
+            };
+            if !path.is_absolute() || !valid {
+                return Err(invalid("Choose a valid game location."));
+            }
+            let identity = existing_id(path);
+            if entries.iter().filter(|g| g["id"] != id).any(|g| {
+                ["file", "watch"]
+                    .iter()
+                    .filter_map(|k| g[*k].as_str())
+                    .map(std::path::Path::new)
+                    .any(|p| {
+                        key(p) == key(path) || identity.is_some() && existing_id(p) == identity
+                    })
+            }) {
+                return Err(invalid("Another game already uses that file."));
+            }
+        }
+        let change = if let Change::Manage(Management::SyncArt(kind)) = change {
+            let rec = entries
+                .iter()
+                .find(|v| v["id"] == id)
+                .ok_or_else(|| invalid("Unknown game"))?;
+            let (path, _) = art_source(rec, kind, &self.path.with_file_name("art/native"))
+                .ok_or_else(|| invalid("Load this artwork first."))?;
+            Change::Artwork {
+                kind: if kind == Kind::Cover {
+                    Kind::Hero
+                } else {
+                    Kind::Cover
+                },
+                path,
+            }
+        } else {
+            change
+        };
         let mut staged = StagedImage(None);
         let total = if let Change::Add(record) = change {
             if entries.iter().any(|g| {
@@ -411,6 +554,12 @@ impl Profile {
             match change {
                 Change::Add(_) => unreachable!(),
                 Change::Artwork { kind, .. } | Change::Downloaded { kind, .. } => {
+                    record[format!("lumaSource_{}", kind.name())] =
+                        if matches!(change, Change::Downloaded { .. }) {
+                            "SteamGridDB".into()
+                        } else {
+                            "Custom".into()
+                        };
                     let mut src: Box<dyn io::Read> = match change {
                         Change::Artwork { path, .. } => Box::new(fs::File::open(path)?),
                         Change::Downloaded { bytes, .. } => Box::new(io::Cursor::new(bytes)),
@@ -514,6 +663,75 @@ pub fn new_id() -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repair_preserves_identity_and_refuses_duplicates_and_stale_changes() {
+        let p = temporary_profile();
+        let old = p.path.with_file_name("missing.exe");
+        let new = std::env::current_exe().unwrap();
+        let mut record = serde_json::json!({"id":"a","title":"Game","file":old,"watch":old,"playMs":987,"unknown":1,"cover":"file:///C:/pic.jpg"});
+        let save = || {
+            p.save(
+                "a",
+                Change::Manage(Management::Relocate(old.clone(), new.clone())),
+            )
+        };
+        fs::write(
+            &p.path,
+            serde_json::json!([record,{"id":"b","file":new,"hidden":true}]).to_string(),
+        )
+        .unwrap();
+        assert!(save().is_err());
+        fs::write(&p.path, serde_json::json!([record]).to_string()).unwrap();
+        save().unwrap();
+        assert!(save().is_err());
+        record["file"] = serde_json::json!(new);
+        record["watch"] = serde_json::json!(new);
+        assert_eq!(p.read(false).unwrap().1[0], record);
+    }
+    #[test]
+    fn artwork_sync_reset_and_cleanup_keep_manual_files_and_hidden_games() {
+        let p = temporary_profile();
+        let dir = p.path.with_file_name("art/native");
+        fs::create_dir_all(&dir).unwrap();
+        let src = p.path.with_file_name("user.png");
+        image::RgbaImage::new(8, 8).save(&src).unwrap();
+        let data = serde_json::json!([{"file":"C:/Games/a.exe","title":"A","id":"a","playMs":123},{"file":"C:/Games/b","title":"B","id":"b","steam":"11","hidden":true}]);
+        fs::write(&p.path, data.to_string()).unwrap();
+        p.save(
+            "a",
+            Change::Artwork {
+                kind: Kind::Cover,
+                path: src.clone(),
+            },
+        )
+        .unwrap();
+        p.save("a", Change::Manage(Management::SyncArt(Kind::Cover)))
+            .unwrap();
+        let rec = &p.read(false).unwrap().1[0];
+        assert_eq!(
+            fs::read(crate::library::image_path(rec["hero"].as_str().unwrap()).unwrap()).unwrap(),
+            fs::read(&src).unwrap()
+        );
+        p.save("a", Change::Manage(Management::ClearArt(Some(Kind::Cover))))
+            .unwrap();
+        assert!(p.read(false).unwrap().1[0]["hero"].is_string());
+        p.save("a", Change::Manage(Management::ClearArt(None)))
+            .unwrap();
+        let rec = &p.read(false).unwrap().1[0];
+        assert!(rec["hero"].is_null() && rec["cover"].is_null());
+        assert_eq!(rec["playMs"], 123);
+        for name in ["steam-11-hero.img", "steam-12-hero.img", "user.img"] {
+            fs::copy(&src, dir.join(name)).unwrap();
+        }
+        p.maintenance(Maintenance::Clean).unwrap();
+        assert!(dir.join("steam-11-hero.img").exists() && !dir.join("steam-12-hero.img").exists());
+        p.maintenance(Maintenance::Clear).unwrap();
+        assert!(
+            src.exists()
+                && dir.join("user.img").exists()
+                && !dir.join("steam-11-hero.img").exists()
+        );
+    }
     fn temporary_profile() -> Profile {
         let dir = std::env::temp_dir().join(new_id().unwrap());
         fs::create_dir(&dir).unwrap();

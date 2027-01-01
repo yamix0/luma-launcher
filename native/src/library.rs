@@ -68,10 +68,11 @@ pub fn nearby_launcher(file: &Path) -> Option<PathBuf> {
         if folder
             .symlink_metadata()
             .is_ok_and(|m| m.is_dir() && !m.is_symlink())
-            && candidate
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file() && !m.is_symlink())
-            && candidate.canonicalize().ok()? != file.canonicalize().ok()?
+            && luma_native::files::executable(&candidate)
+                .flatten()
+                .is_some_and(|id| {
+                    luma_native::files::existing_id(file).is_some_and(|game| game != id)
+                })
         {
             return Some(candidate);
         }
@@ -110,7 +111,7 @@ pub struct Game {
     pub recent: u64,
 }
 
-fn image_path(url: &str) -> Option<PathBuf> {
+pub(crate) fn image_path(url: &str) -> Option<PathBuf> {
     let path = url.strip_prefix("file:///")?;
     let path = percent_decode_str(path).decode_utf8().ok()?;
     let path = PathBuf::from(path.replace('/', "\\"));
@@ -367,15 +368,20 @@ mod tests {
         let dir = root.join("Game");
         fs::create_dir_all(dir.join("Launcher")).unwrap();
         let exe = dir.join("Game.exe");
-        fs::write(&exe, []).unwrap();
-        fs::write(root.join("Launcher.exe"), []).unwrap();
+        let binary = std::env::current_exe().unwrap();
+        fs::copy(&binary, &exe).unwrap();
+        fs::copy(&binary, root.join("Launcher.exe")).unwrap();
         assert!(nearby_launcher(&exe).is_none());
         fs::write(dir.join("Launcher/launcher.exe"), []).unwrap();
+        assert!(nearby_launcher(&exe).is_none());
+        fs::copy(&binary, dir.join("Launcher/launcher.exe")).unwrap();
+        fs::hard_link(&exe, dir.join("Launcher.exe")).unwrap();
         assert_eq!(
             nearby_launcher(&exe),
             Some(dir.join("Launcher/Launcher.exe"))
         );
-        fs::write(dir.join("LAUNCHER.EXE"), []).unwrap();
+        fs::remove_file(dir.join("Launcher.exe")).unwrap();
+        fs::copy(&binary, dir.join("LAUNCHER.EXE")).unwrap();
         assert_eq!(nearby_launcher(&exe), Some(dir.join("Launcher.exe")));
         assert!(nearby_launcher(&dir.join("launcher.exe")).is_none());
         fs::remove_dir_all(root).unwrap();
