@@ -5,11 +5,15 @@ param(
   [Parameter(Mandatory)][string]$Native,
   [Parameter(Mandatory)][string]$Binary,
   [switch]$CheckRestart,
-  [string]$TestClient
+  [string]$TestClient,
+  [switch]$CheckRemoval
 )
 
 $ErrorActionPreference = 'Stop'
 if ($Previous -and $Electron) { throw 'Use one original installer per clean runner' }
+if ($CheckRemoval -and ($env:GITHUB_ACTIONS -ne 'true' -or $env:LUMA_RUNNER -ne 'github-hosted')) {
+  throw 'Only exercise interactive removal on a disposable GitHub runner'
+}
 if ($TestClient -and (!$Previous -or !$CheckRestart -or !$CheckLibrary)) {
   throw 'In-app testing requires the previous Rust installer, restart and library checks'
 }
@@ -37,7 +41,10 @@ function Snapshot {
 }
 
 function Verify([string]$stage) {
-  if ((Snapshot) -cne $baseline -or (Get-FileHash $gameFile).Hash -ne $gameHash) {
+  if ($CheckRemoval -and ![Removal]::HasKey()) { throw "Credential lost during $stage" }
+  $current = Snapshot
+  if ($current -cne $baseline -or (Get-FileHash $gameFile).Hash -ne $gameHash) {
+    Compare-Object ($baseline -split "\r?\n") ($current -split "\r?\n") | Format-Table | Out-Host
     throw "Profile or external game changed during $stage"
   }
   if ((Get-Content $extra -Raw) -ne 'unrelated') { throw 'Unrelated file changed' }
@@ -128,7 +135,7 @@ $hidden = @{id='game-2'; title='Hidden'; file=$gameFile; hidden=$true; playMs=98
 $settings = @{
   language='vi'; auto=$false; liveDiscovery=$false; welcome=$false; sound=$true; motion=$false
   closeMode='exit'; roots=@('D:\Games'); ignored=@('c:\games\old.exe')
-  excludedFolders=@('D:\Games\Skip'); unknown=@{keep=$true}
+  excludedFolders=@('D:\Games\Skip'); unknown=@{keep=$true}; autoArtwork=$false
 }
 $utf8 = New-Object Text.UTF8Encoding($false)
 [IO.File]::WriteAllText("$profilePath\games.json", (ConvertTo-Json -InputObject @($game, $hidden) -Depth 5), $utf8)
@@ -136,6 +143,10 @@ $utf8 = New-Object Text.UTF8Encoding($false)
 $updates = Join-Path $profilePath 'updates'
 New-Item -ItemType Directory -Path $updates | Out-Null
 [IO.File]::WriteAllText("$updates\keep.txt", 'unrelated')
+if ($CheckRemoval) {
+  . "$PSScriptRoot/removal.ps1"
+  Initialize-RemovalFixture
+}
 $baseline = Snapshot
 if ($CheckLibrary) { Write-Output "Baseline SHA-256 hashes of the synthetic profile$([Environment]::NewLine)$baseline" }
 $flags = '/S --updated'
@@ -146,8 +157,8 @@ if ($CheckRestart) {
   if (!$TestClient) { Copy-Item $Native $setup }
 }
 if ($TestClient) {
-  if ($oldVersion -ne '0.1.7' -or (Get-Item $TestClient).VersionInfo.ProductVersion -ne $oldVersion) {
-    throw 'Expected a 0.1.7 test-channel client'
+  if ($oldVersion -notin '0.1.7','1.0.0-rc.1' -or (Get-Item $TestClient).VersionInfo.ProductVersion -ne $oldVersion) {
+    throw 'Expected a matching test-channel client'
   }
   # The standard client only supports stable releases. Keep its NSIS registration.
   Copy-Item -LiteralPath $TestClient -Destination $exe -Force
@@ -228,3 +239,4 @@ ConfirmNative
 Verify 'Rust reinstall'
 Remove-Luma
 Verify 'final uninstall'
+if ($CheckRemoval) { Test-RemovalOptions }

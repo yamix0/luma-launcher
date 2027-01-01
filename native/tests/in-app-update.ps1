@@ -1,10 +1,11 @@
-# Drive the installed 0.1.7 test client on a disposable Windows runner.
+# Drive an installed test-feed client on a disposable Windows runner.
 param(
   [Parameter(Mandatory)][string]$Exe,
   [Parameter(Mandatory)][string]$Setup,
   [Parameter(Mandatory)][string]$ExpectedHash
 )
 $ErrorActionPreference = 'Stop'
+$version = (Get-Item $Exe).VersionInfo.ProductVersion
 if ((Test-Path $Setup) -or (Test-Path "$Setup.part")) { throw 'Expected an empty update cache' }
 
 Add-Type @'
@@ -39,7 +40,7 @@ public static class UpdateClient {
     int[] r = new int[4];
     if (h == IntPtr.Zero || Window(pid,"LumaNativeLibrary") != h || !GetClientRect(h,r))
       throw new Exception("Missing client window");
-    // Center of View.update in the 0.1.7 header, in device pixels.
+    // Center of View.update in the header, in device pixels.
     double scale = GetDpiForWindow(h) / 96.0;
     int x = (int)(r[2] - Math.Clamp(r[2]*0.05,24*scale,96*scale) - 95*scale);
     int y = (int)(Math.Clamp(r[3]*0.046,18*scale,44*scale) + 58*scale);
@@ -48,6 +49,12 @@ public static class UpdateClient {
       throw new Exception("Cannot activate update control");
   }
 
+  public static void ConfirmIsland(int pid, IntPtr owner) {
+    // The install panel starts with no selection. Up selects its last row.
+    if (Window(pid,"LumaNativeLibrary") != owner || Window(pid,"#32770") != IntPtr.Zero ||
+        !PostMessage(owner,0x100,0x26,0) || !PostMessage(owner,0x100,0x20,0))
+      throw new Exception("Cannot confirm install in the RC library");
+  }
   public static bool Confirm(int pid, IntPtr owner) {
     IntPtr dialog = Window(pid,"#32770");
     if (dialog == IntPtr.Zero) return false;
@@ -66,32 +73,37 @@ $client = Start-Process -FilePath $Exe -PassThru -WindowStyle Normal
 $timer = [Diagnostics.Stopwatch]::StartNew()
 do {
   Start-Sleep -Milliseconds 200
-  if ($client.HasExited -or $timer.Elapsed.TotalSeconds -gt 30) { throw '0.1.7 library unavailable' }
+  if ($client.HasExited -or $timer.Elapsed.TotalSeconds -gt 30) { throw "$version library unavailable" }
   $window = [UpdateClient]::Window($client.Id, 'LumaNativeLibrary')
 } until ($window -ne [IntPtr]::Zero)
-Write-Output "Started test-channel 0.1.7 PID $($client.Id) with empty cache"
+Write-Output "Started test-channel $version PID $($client.Id) with empty cache"
 # Allow the startup check to complete. Never repeat a click during a transfer.
 Start-Sleep -Seconds 7
 [UpdateClient]::ClickUpdate($client.Id, $window)
 $timer.Restart()
 while (!(Test-Path $Setup)) {
   if ($client.HasExited -or $timer.Elapsed.TotalSeconds -gt 60) {
-    throw "0.1.7 did not stage the download. Partial file present = $(Test-Path "$Setup.part")"
+    throw "$version did not stage the download. Partial file present = $(Test-Path "$Setup.part")"
   }
   Start-Sleep -Milliseconds 200
 }
 if ((Test-Path "$Setup.part") -or (Get-FileHash $Setup).Hash -ne $ExpectedHash) {
   throw 'Unexpected download or leftover partial file'
 }
-$pass = "PASS 0.1.7 staged $( (Get-Item $Setup).Length ) bytes with SHA-256 $ExpectedHash"
+$pass = "PASS $version staged $((Get-Item $Setup).Length) bytes with SHA-256 $ExpectedHash"
 Write-Output $pass
 if ($env:GITHUB_STEP_SUMMARY) { "- $pass" | Add-Content $env:GITHUB_STEP_SUMMARY }
 Start-Sleep -Milliseconds 750
 [UpdateClient]::ClickUpdate($client.Id, $window)
 $timer.Restart()
-while (![UpdateClient]::Confirm($client.Id, $window)) {
-  if ($client.HasExited -or $timer.Elapsed.TotalSeconds -gt 12) { throw 'Missing install confirmation' }
-  Start-Sleep -Milliseconds 200
+if ($version -eq '1.0.0-rc.1') {
+  Start-Sleep -Milliseconds 800
+  [UpdateClient]::ConfirmIsland($client.Id, $window)
+} else {
+  while (![UpdateClient]::Confirm($client.Id, $window)) {
+    if ($client.HasExited -or $timer.Elapsed.TotalSeconds -gt 12) { throw 'Missing install confirmation' }
+    Start-Sleep -Milliseconds 200
+  }
 }
-if (!$client.WaitForExit(30000) -or $client.ExitCode -ne 0) { throw '0.1.7 did not exit cleanly' }
+if (!$client.WaitForExit(30000) -or $client.ExitCode -ne 0) { throw "$version did not exit cleanly" }
 Write-Output 'PASS confirmed install and old client exited cleanly'

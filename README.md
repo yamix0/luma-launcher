@@ -10,7 +10,9 @@ Luma is a Rust game library for Windows x64. It scans Steam and Epic Games insta
 
 ## Install and upgrade
 
-Download `Luma-Setup-<version>-x64.exe` and run it as your regular Windows user. To upgrade from Electron 0.1.6, close Luma and run the Rust installer directly. Setup uses the existing installation directory and keeps the profile in `%APPDATA%\Luma`. The library, settings, artwork and playtime remain available after uninstalling and reinstalling.
+Download `Luma-Setup-<version>-x64.exe` and run it as your regular Windows user. To upgrade from Electron 0.1.6, close Luma and run the Rust installer directly. Setup uses the existing installation directory and keeps the profile in `%APPDATA%\Luma`.
+
+Uninstall keeps your data by default. To remove the library, playtime, settings, backups, saved artwork, cache and saved SteamGridDB key, select **Also delete my Luma data** and confirm. Games and original images outside the profile stay on disk.
 
 Installed copies check for stable releases at startup and every six hours. Press F6 in the library to check manually. Luma verifies the download size and SHA-256 before installing. Finish active games and scans before restarting.
 
@@ -25,7 +27,9 @@ Installed copies check for stable releases at startup and every six hours. Press
 
 ## Tiếng Việt
 
-Tải bộ cài Windows x64 từ [GitHub Releases](https://github.com/yamix0/luma-launcher/releases/latest). Để nâng cấp từ Electron 0.1.6, hãy đóng Luma rồi chạy bộ cài Rust. Bộ cài dùng lại thư mục cài đặt cũ và giữ nguyên thư viện, cài đặt, ảnh và thời gian chơi trong `%APPDATA%\Luma`. Dữ liệu vẫn được giữ khi gỡ ứng dụng.
+Tải bộ cài Windows x64 từ [GitHub Releases](https://github.com/yamix0/luma-launcher/releases/latest). Để nâng cấp từ Electron 0.1.6, hãy đóng Luma rồi chạy bộ cài Rust. Bộ cài dùng lại thư mục cài đặt cũ và giữ nguyên thư viện, cài đặt, ảnh và thời gian chơi trong `%APPDATA%\Luma`.
+
+Khi gỡ ứng dụng, Luma mặc định giữ dữ liệu. Để xóa thư viện, thời gian chơi, cài đặt, bản sao lưu, ảnh đã lưu, bộ nhớ đệm và khóa SteamGridDB, chọn **Also delete my Luma data** rồi xác nhận. Game và ảnh gốc bên ngoài thư mục hồ sơ vẫn được giữ nguyên.
 
 Giao diện dùng tiếng Anh. Nhấn F5 để duyệt game từ Steam, Epic Games, thư mục cục bộ, Registry và shortcut Windows. Dùng **Choose EXE** để chuyển sang mở trực tiếp và **Add selected** để xác nhận nhập các game đã chọn. Nhấn **+** để thêm game, Ctrl+F để tìm kiếm và F6 để kiểm tra bản cập nhật. Chọn game trên dải thẻ rồi nhấn Enter hoặc Space để chơi. Chọn **View all** để mở lưới, hoặc **…** để chọn ảnh bìa và ảnh nền.
 

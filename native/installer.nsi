@@ -3,6 +3,7 @@ RequestExecutionLevel user
 !include MUI2.nsh
 !include FileFunc.nsh
 !include LogicLib.nsh
+!include nsDialogs.nsh
 
 ; electron-builder UUID v5 for io.github.eve2k.luma
 !define GUID "ac17f462-0e10-5c7e-9f2b-558f1cc0aa62"
@@ -23,7 +24,10 @@ VIAddVersionKey "LegalCopyright" "Luma contributors"
 !define MUI_UNICON "..\assets\branding\icon.ico"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\Luma.exe"
-!define MUI_UNCONFIRMPAGE_TEXT_TOP "Your library, settings, artwork and playtime will stay in your Luma profile."
+UninstallCaption "Uninstall Luma"
+Var DataCheckbox
+Var DeleteProfile
+Var CleanupError
 
 Var Previous
 Var ForceRun
@@ -32,9 +36,109 @@ Var Legacy
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
-!insertmacro MUI_UNPAGE_CONFIRM
+UninstPage custom un.Options un.ConfirmOptions
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+Function un.Options
+  SetShellVarContext current
+  StrCpy $DeleteProfile 0
+  !insertmacro MUI_HEADER_TEXT "Uninstall Luma" "Choose what to keep on this PC."
+  nsDialogs::Create 1018
+  Pop $0
+  StrCmp $0 error 0 +2
+  Abort
+  ${NSD_CreateLabel} 0 0 100% 26u "Luma will be removed from $INSTDIR. Your profile will be kept unless you select the option below."
+  Pop $0
+  ${NSD_CreateCheckbox} 0 34u 100% 14u "Also delete my Luma data"
+  Pop $DataCheckbox
+  ${NSD_Uncheck} $DataCheckbox
+  ${NSD_CreateLabel} 10u 54u 95% 42u "Permanently remove your library, playtime, settings, backups, saved artwork, cache and SteamGridDB key for this Windows account."
+  Pop $0
+  ${NSD_CreateLabel} 10u 101u 95% 24u "Installed games and original artwork outside Luma will stay on this PC."
+  Pop $0
+  nsDialogs::Show
+FunctionEnd
+
+Function un.ConfirmOptions
+  StrCpy $DeleteProfile 0
+  ${NSD_GetState} $DataCheckbox $0
+  ${If} $0 == ${BST_CHECKED}
+    MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONEXCLAMATION "Permanently delete your Luma data and saved API key? This cannot be undone." /SD IDNO IDYES confirmed
+    Abort
+    confirmed:
+    StrCpy $DeleteProfile 1
+  ${EndIf}
+FunctionEnd
+
+; Check every parent before deleting files. Never recurse through user directories.
+!macro CheckProfileDir suffix
+  System::Call 'kernel32::GetFileAttributesW(w "$APPDATA\Luma${suffix}") i.r0 ?e'
+  Pop $1
+  ${If} $0 == -1
+    ${If} $1 != 2
+    ${AndIf} $1 != 3
+      Goto unsafeProfile
+    ${EndIf}
+  ${Else}
+    IntOp $0 $0 & 0x410
+    IntCmp $0 0x10 +1 unsafeProfile unsafeProfile
+  ${EndIf}
+!macroend
+
+!macro DeleteArt folder
+  Delete "$APPDATA\Luma\art\${folder}\*.img"
+  Delete "$APPDATA\Luma\art\${folder}\*.png"
+  Delete "$APPDATA\Luma\art\${folder}\*.jpg"
+  Delete "$APPDATA\Luma\art\${folder}\*.jpeg"
+  Delete "$APPDATA\Luma\art\${folder}\*.webp"
+!macroend
+
+Function un.RemoveProfile
+  StrCmp $APPDATA "" unsafeProfile
+  !insertmacro CheckProfileDir ""
+  !insertmacro CheckProfileDir "\art"
+  !insertmacro CheckProfileDir "\art\custom"
+  !insertmacro CheckProfileDir "\art\native"
+  !insertmacro CheckProfileDir "\cache"
+  !insertmacro CheckProfileDir "\updates"
+  ClearErrors
+  Delete "$APPDATA\Luma\games.json"
+  Delete "$APPDATA\Luma\games.json.before-native-*.bak"
+  Delete "$APPDATA\Luma\games.json.native-*.tmp"
+  Delete "$APPDATA\Luma\settings.json"
+  Delete "$APPDATA\Luma\settings.json.before-s9.bak"
+  Delete "$APPDATA\Luma\settings-*.tmp"
+  Delete "$APPDATA\Luma\cache\discovery.db"
+  Delete "$APPDATA\Luma\cache\discovery.db-*"
+  Delete "$APPDATA\Luma\updates\Luma-Setup.exe"
+  Delete "$APPDATA\Luma\updates\Luma-Setup.exe.part"
+  Delete "$APPDATA\Luma\art\native\*.part"
+  Delete "$APPDATA\Luma\art\native\steamgrid.db"
+  Delete "$APPDATA\Luma\art\native\steamgrid.db-*"
+  !insertmacro DeleteArt custom
+  !insertmacro DeleteArt native
+  IfErrors 0 +2
+  StrCpy $CleanupError 1
+  System::Call 'advapi32::CredDeleteW(w "Luma Launcher/SteamGridDB", i 1, i 0) i.r0 ?e'
+  Pop $1
+  ${If} $0 == 0
+  ${AndIf} $1 != 1168
+    StrCpy $CleanupError 1
+  ${EndIf}
+  RMDir "$APPDATA\Luma\art\custom"
+  RMDir "$APPDATA\Luma\art\native"
+  RMDir "$APPDATA\Luma\art"
+  RMDir "$APPDATA\Luma\cache"
+  RMDir "$APPDATA\Luma\updates"
+  RMDir "$APPDATA\Luma"
+  ClearErrors
+  StrCmp $CleanupError 1 unsafeProfile
+  Return
+  unsafeProfile:
+  SetErrorLevel 3
+  MessageBox MB_OK|MB_ICONEXCLAMATION "Luma was uninstalled, but some data could not be removed. Check your Luma profile and Windows Credential Manager." /SD IDOK
+FunctionEnd
 
 Function .onInit
   SetShellVarContext current
@@ -192,4 +296,8 @@ Section "Uninstall"
   DeleteRegKey HKCU "${UNINSTALL}"
   DeleteRegKey HKCU "${INSTALL}"
   RMDir "$INSTDIR"
+  IfSilent done
+  StrCmp $DeleteProfile 1 0 done
+  Call un.RemoveProfile
+  done:
 SectionEnd
