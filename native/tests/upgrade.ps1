@@ -41,7 +41,9 @@ function Snapshot {
 }
 
 function Verify([string]$stage) {
-  if ((Snapshot) -cne $baseline -or (Get-FileHash $gameFile).Hash -ne $gameHash) {
+  $current = Snapshot
+  if ($current -cne $baseline -or (Get-FileHash $gameFile).Hash -ne $gameHash) {
+    Compare-Object ($baseline -split "\r?\n") ($current -split "\r?\n") | Format-Table | Out-Host
     throw "Profile or external game changed during $stage"
   }
   if ((Get-Content $extra -Raw) -ne 'unrelated') { throw 'Unrelated file changed' }
@@ -132,7 +134,7 @@ $hidden = @{id='game-2'; title='Hidden'; file=$gameFile; hidden=$true; playMs=98
 $settings = @{
   language='vi'; auto=$false; liveDiscovery=$false; welcome=$false; sound=$true; motion=$false
   closeMode='exit'; roots=@('D:\Games'); ignored=@('c:\games\old.exe')
-  excludedFolders=@('D:\Games\Skip'); unknown=@{keep=$true}
+  excludedFolders=@('D:\Games\Skip'); unknown=@{keep=$true}; autoArtwork=$false
 }
 $utf8 = New-Object Text.UTF8Encoding($false)
 [IO.File]::WriteAllText("$profilePath\games.json", (ConvertTo-Json -InputObject @($game, $hidden) -Depth 5), $utf8)
