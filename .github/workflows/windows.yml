@@ -15,10 +15,23 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 25
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - name: Prepare NSIS 3.12
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'nsis-bundle-3.12.tar.gz'
+          Invoke-WebRequest 'https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis%401.2.1/nsis-bundle-3.12.tar.gz' -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '56997fdefe25e7928a1a68b4583d08b240b66cf660234053b20131a74cc082f4') {
+            throw 'Unexpected NSIS bundle'
+          }
+          tar -xf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\nsis-bundle\windows\makensis.exe" /VERSION
       - name: Test Rust
         shell: pwsh
         working-directory: native
@@ -34,7 +47,7 @@ jobs:
       - name: Package and test Windows installer
         shell: pwsh
         run: |
-          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          $nsis = Join-Path $env:RUNNER_TEMP 'nsis-bundle\windows\makensis.exe'
           .\native\build.ps1 -MakeNsis $nsis
           $binary = Get-Item native/target/x86_64-pc-windows-msvc/release/luma-native.exe
           $version = $binary.VersionInfo.ProductVersion
